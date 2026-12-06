@@ -164,7 +164,7 @@ class ModelEvaluator:
             for (cx, cy) in coords:
                 if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
                     continue
-                hm = self.heatmap_gen.generate([(cx, cy)], size=self.heatmap_size)
+                hm = self.heatmap_gen.generate([(cx, cy)], self.device)
                 heatmaps[i] = torch.max(heatmaps[i], hm)
 
         return heatmaps   # (B, 1, H, W)
@@ -431,14 +431,39 @@ class ModelEvaluator:
 # ============================================================================
 
 def load_model(checkpoint_path: str, device: torch.device):
-    """Charge uniquement le modèle (heads). Encoder pas nécessaire."""
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    model = ChestXRayMultiTask(...)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.to(device)
-    model.eval()
-    return model
+    """Charge le modèle complet (encoder + heads) depuis un checkpoint."""
+    
+    encoder = RadDino()
+    for p in encoder.parameters():
+        p.requires_grad = False
+    encoder.eval()
 
+    model = ChestXRayMultiTask(
+        encoder=encoder,
+        embed_dim=768,
+        num_patches=37 * 37,
+        output_size=224,
+    )
+
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    state = ckpt.get("model_state_dict", ckpt)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+
+    if missing:
+        print(f"  ⚠ Clés manquantes  : {missing[:3]}")
+    if unexpected:
+        print(f"  ⚠ Clés inattendues : {unexpected[:3]}")
+    if not missing and not unexpected:
+        print("  ✓ Poids chargés parfaitement")
+
+    model.to(device).eval()
+    encoder.to(device).eval()
+
+    print(f"  ✓ Checkpoint : {os.path.basename(checkpoint_path)}")
+    print(f"  ✓ Epoch      : {ckpt.get('epoch', 'N/A')}")
+    print(f"  ✓ Val loss    : {ckpt.get('best_val_loss', 'N/A')}")
+
+    return model, encoder
 
 # ============================================================================
 # MAIN

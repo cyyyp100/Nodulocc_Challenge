@@ -238,7 +238,7 @@ class AugmentedFastTrainer(FastTrainer):
         """
         images = images.to(self.device)
 
-        with torch.amp.autocast(device_type=device.type,
+        with torch.amp.autocast(device_type=self.device.type,
                         enabled=(device.type == 'cuda')):
             outputs = self.encoder(images)
 
@@ -253,26 +253,41 @@ class AugmentedFastTrainer(FastTrainer):
             raise ValueError(f"Format de sortie RadDino inconnu: {type(outputs)}")
 
         return cls_tokens, patch_tokens
-
+    
     def _generate_heatmaps(
-        self, coords_batch: List[List[Tuple]], size: int
-    ) -> torch.Tensor:
-        """Génère les heatmaps gaussiennes depuis les coordonnées."""
+    self, coords_batch: List[List[Tuple]], size: int
+        ) -> torch.Tensor:
+        """
+        Génère des heatmaps gaussiennes directement à la résolution demandée.
+    
+        Args:
+        coords_batch: Liste de listes de (x_norm, y_norm) en [0,1]
+        size: Taille spatiale de sortie (H = W = size)
+    
+        Returns:
+        Tensor (B, 1, size, size) sur self.device
+        """
         B = len(coords_batch)
+        sigma = self.heatmap_gen.sigma
+
+        # Grille de coordonnées (réutilisable pour tout le batch)
+        y = torch.arange(size, device=self.device, dtype=torch.float32).view(-1, 1)
+        x = torch.arange(size, device=self.device, dtype=torch.float32).view(1, -1)
+
         heatmaps = torch.zeros(B, 1, size, size, device=self.device)
 
         for i, coords in enumerate(coords_batch):
             for (cx, cy) in coords:
-                # Vérification que les coords sont dans [0,1]
                 if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
                     continue
-                hm = self.heatmap_gen.generate(
-                    [(cx, cy)],
-                    size=size
-                )
-                heatmaps[i] = torch.max(heatmaps[i], hm.to(self.device))
+                g = torch.exp(-(
+                    (x - cx * size) ** 2 + (y - cy * size) ** 2
+                ) / (2 * sigma ** 2))
+                heatmaps[i, 0] = torch.maximum(heatmaps[i, 0], g)
 
         return heatmaps
+
+
 
     def train_phase1_with_lidc(
         self,
@@ -297,7 +312,7 @@ class AugmentedFastTrainer(FastTrainer):
         print(f"  LIDC loss weight: {self.lidc_loss_weight}x")
         print(f"{'='*60}\n")
 
-        scaler = torch.cuda.amp.GradScaler()
+        scaler = torch.amp.GradScaler('cuda')
         lidc_iter = iter(lidc_img_loader)
 
         for epoch in range(num_epochs):
@@ -364,21 +379,23 @@ class AugmentedFastTrainer(FastTrainer):
     ) -> Tuple[torch.Tensor, Dict]:
         """Étape sur un batch de features NIH pré-cachées."""
         cls_tokens   = batch["cls_token"].to(self.device)
-        patch_tokens = batch["patch_tokens"].to(self.device)
+        patch_tokens = batch["spatial"]
+        if patch_tokens is not None:
+            patch_tokens = patch_tokens.to(self.device)
         labels       = batch["label"].to(self.device)
         coords       = batch.get("coords", [[] for _ in range(cls_tokens.shape[0])])
 
         # Heatmaps depuis coords
         heatmaps = self._generate_heatmaps(coords, self.model.output_size)
 
-        with torch.amp.autocast(device_type=device.type,
+        with torch.amp.autocast(device_type=self.device.type,
                         enabled=(device.type == 'cuda')):
             logits, pred_heatmaps = self.model.forward_from_features(
                 cls_tokens, patch_tokens
             )
-            loss = self.criterion(logits, labels, pred_heatmaps, heatmaps)
+            loss, loss_dict = self.criterion(logits, pred_heatmaps, labels, heatmaps)
 
-        return loss, {"loss": loss.item()}
+        return loss, {"loss": loss.item(), **loss_dict}
 
     def _step_lidc_batch(
         self, batch: Dict, scaler: torch.cuda.amp.GradScaler
@@ -394,7 +411,7 @@ class AugmentedFastTrainer(FastTrainer):
         # Heatmaps
         heatmaps = self._generate_heatmaps(coords, self.model.output_size)
 
-        with torch.amp.autocast(device_type=device.type,
+        with torch.amp.autocast(device_type=self.device.type,
                         enabled=(device.type == 'cuda')):
             logits, pred_heatmaps = self.model.forward_from_features(
                 cls_tokens, patch_tokens
@@ -406,7 +423,7 @@ class AugmentedFastTrainer(FastTrainer):
                 heatmaps,        # target_heatmaps (B, H, W)
             )
 
-        return total_loss, {"loss": total_loss.item()}
+        return total_loss, {"loss": total_loss.item(), **loss_dict}
 
     def _save_checkpoint(
         self, epoch: int, train_loss: float, val_metrics: Dict

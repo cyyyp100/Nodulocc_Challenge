@@ -133,14 +133,14 @@ def collect_predictions(
         # ---- Extraction features ----
         if source == "nih":
             cls_tok  = batch["cls_token"].to(device)
-            pat_tok  = batch["patch_tokens"].to(device)
+            pat_tok  = batch["spatial"].to(device)
             labels   = batch["label"]
             coords   = batch.get("coords", [[] for _ in range(cls_tok.shape[0])])
             filenames = batch.get("filename", ["" for _ in range(cls_tok.shape[0])])
             images_np = None   # pas d'image brute en NIH caché
         else:
             imgs = batch["image"].to(device)
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast(device_type=device.type):
                 out = encoder(imgs)
             if isinstance(out, tuple):
                 cls_tok, pat_tok = out[0], out[1]
@@ -155,7 +155,7 @@ def collect_predictions(
             images_np = imgs.cpu().numpy()   # (B, 3, H, W)
 
         # ---- Forward ----
-        with torch.cuda.amp.autocast():
+        with torch.amp.autocast(device_type=device.type):
             logits, pred_hm = model.forward_from_features(cls_tok, pat_tok)
 
         probs  = torch.sigmoid(logits).cpu().numpy().flatten()   # (B,)
@@ -192,7 +192,7 @@ def collect_predictions(
 
             # Heatmap GT
             if len(c) > 0:
-                gh = heatmap_gen.generate(c, size=ph.shape[0])
+                gh = heatmap_gen.generate(c, device)
                 if isinstance(gh, torch.Tensor):
                     gh = gh.squeeze().numpy()
             else:

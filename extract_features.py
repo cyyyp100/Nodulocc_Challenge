@@ -45,7 +45,8 @@ from FastV2 import (
     GaussianHeatmapGenerator,
     LIDC_DIR,
     LOCALIZATION_CSV,
-    _load_png, 
+    _load_png,
+    _resize_tensor_image, 
     _extract_coords_from_row
 )
 
@@ -245,7 +246,8 @@ def extract_lidc_features(
                 print(f"  ⚠ Fichier manquant : {img_path}")
                 continue
 
-            image  = _load_png(img_path, image_size)      # Tensor (1, H, W)
+            image  = _load_png(img_path)      # Tensor (1, H, W)
+            image = _resize_tensor_image(image, image_size)  # redimensionner à image_size
             coords = _extract_coords_from_row(row)        # [(x,y), ...]
             label  = 1.0 if len(coords) > 0 else 0.0
 
@@ -265,7 +267,7 @@ def extract_lidc_features(
                     aug_label  = label
 
                 # ── Heatmap GT ──────────────────────────────────────────
-                heatmap = heatmap_gen.generate(aug_coords)
+                heatmap = heatmap_gen.generate(aug_coords, device)
                 # heatmap : Tensor (1, H_hm, W_hm)
 
                 # ── Encoder ─────────────────────────────────────────────
