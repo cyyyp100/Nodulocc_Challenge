@@ -30,6 +30,7 @@ from FastV2 import (
     _load_png,
     _extract_coords_from_row,
     _resize_tensor_image,
+    set_seed,
 )
 from Stratified_sampler import create_stratified_nih_loaders
 from config import config
@@ -56,7 +57,7 @@ class AugmentedLIDCDataset(Dataset):
         lidc_dir: str,
         image_size: int = 224,
         augment: bool = True,
-        repeat_factor: int = 15,  # Répéter 15x les 260 images → ~3900 samples
+        repeat_factor: int = 15,  # répète 15x chaque ligne annotée (113 images, 179 points)
         heatmap_size: int = 224,
     ):
         super().__init__()
@@ -451,6 +452,7 @@ class AugmentedFastTrainer(FastTrainer):
 
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    set_seed(config["seed"])
 
     frac_tag = (
         f"_frac{config['data_fraction']:.2f}" if config["data_fraction"] < 1.0 else ""

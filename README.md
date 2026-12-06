@@ -20,7 +20,7 @@ Two questions on the same radiograph, answered by one model:
 1. **Classification.** Is a pulmonary nodule present?
 2. **Localization.** Where is it, as a spatial probability map rather than a bounding box?
 
-The hard part is not the architecture. It is the data. Nodule annotations with coordinates are extremely scarce: the LIDC subset used here has **260 annotated images**, against tens of thousands of weakly labelled NIH ChestX-ray images. A naive training run drowns the 260 useful examples and the localization head learns nothing.
+The hard part is not the architecture. It is the data. Nodule annotations with coordinates are extremely scarce: the LIDC subset used here has **113 annotated images** (179 nodule points), against 63,066 weakly labelled NIH ChestX-ray images. A naive training run drowns the 113 useful examples and the localization head learns nothing.
 
 Most of the work below is a response to that imbalance.
 
@@ -32,7 +32,7 @@ Most of the work below is a response to that imbalance.
 flowchart LR
     A["NIH ChestX-ray<br/>weak labels, large"] --> B["RAD-DINO<br/>frozen encoder"]
     B --> C[("Feature cache<br/>cls + patch tokens")]
-    D["LIDC<br/>260 images with coords"] --> E["Aggressive<br/>augmentation"]
+    D["LIDC<br/>113 images with coords"] --> E["Aggressive<br/>augmentation"]
     E --> F["RAD-DINO<br/>frozen, live extraction"]
     C --> G["Shared projections"]
     F --> G
@@ -47,7 +47,7 @@ flowchart LR
 
 **Live extraction where the data is scarce.** LIDC images cannot be cached, because caching would freeze the augmentation. They go through the encoder on every batch instead, so each epoch genuinely sees different images.
 
-**Aggressive augmentation on the 260.** Geometric (flips, rotation up to 30°, translation, zoom) and photometric (brightness 0.4 to 2.2, contrast 0.3 to 3.5, gamma, Gaussian noise, salt and pepper, blur, sharpen), with a repeat factor of 15 that turns 260 images into roughly 3900 samples per epoch. Coordinates are transformed alongside the image so the heatmap targets stay correct.
+**Aggressive augmentation on the 113.** Geometric (flips, rotation up to 30°, translation, zoom) and photometric (brightness 0.4 to 2.2, contrast 0.3 to 3.5, gamma, Gaussian noise, salt and pepper, blur, sharpen), with a repeat factor of 15, so every annotated example is seen 15 times per epoch. Coordinates are transformed alongside the image so the heatmap targets stay correct.
 
 **Batch interleaving with a weighted loss.** Every NIH batch is followed by a LIDC batch, and the LIDC loss is weighted 3× so the rare annotated examples actually move the gradients.
 
@@ -68,7 +68,7 @@ Two phases, cost-ordered rather than convenience-ordered.
 
 Common to both: AdamW with weight decay 0.01, cosine annealing, mixed precision through `torch.amp`, gradient clipping at 1.0, stratified sampling on NIH.
 
-> **Note on the current state of the code.** Phase 2 is written but commented out at the bottom of `train.py`. The published results come from phase 1 only. Fine-tuning the backbone was the next step when the hackathon clock ran out.
+> **Note on the current state of the code.** `train.py` covers phase 1 only. Phase 2 is implemented in `FastTrainer.train_phase2` and called by the `FastV2.py` entry point, not by `train.py`. No result is published yet: see Results and Known gaps.
 
 ---
 
@@ -99,7 +99,7 @@ A qualitative figure carries more weight than the table here: overlay a few pred
 | `Stratified_sampler.py` | Stratified NIH train and validation loaders |
 | `Evaluate.py` | Metrics and evaluation loops |
 | `Visualize.py` | Heatmap overlays and qualitative inspection |
-| `config.py` | Hyperparameters |
+| `config.py` | Single configuration read by all scripts |
 
 ---
 
@@ -108,14 +108,16 @@ A qualitative figure carries more weight than the table here: overlay a few pred
 ```bash
 git clone https://github.com/cyyyp100/Nodulocc_Challenge.git
 cd Nodulocc_Challenge
-pip install -r requirements.txt   # à créer, voir Known gaps
+pip install -r requirements.txt
 ```
+
+`rad_dino` is the PyPI package `rad-dino`, the wrapper around the `microsoft/rad-dino` encoder. It needs Python 3.10 or later.
 
 Expected data layout, set through `LIDC_DIR`, `NIH_DIR`, `LOCALIZATION_CSV` and `CLASSIFICATION_CSV` in `FastV2.py`:
 
 ```
 NIH_DIR/                 chest radiographs, weak labels
-LIDC_DIR/                260 radiographs with nodule coordinates
+LIDC_DIR/                113 radiographs with nodule coordinates
 LOCALIZATION_CSV         filename + nodule coordinates
 CLASSIFICATION_CSV       filename + binary label
 ```
@@ -134,12 +136,15 @@ A CUDA GPU is strongly recommended. Live feature extraction on the LIDC branch i
 
 Kept deliberately visible, because this was written against a hackathon deadline.
 
-- **`rad_dino.py` is missing from the repository.** `train.py` opens with `from rad_dino import RadDino` and that module is not committed, so the project does not run as cloned. This is the first thing to fix.
-- **No `requirements.txt`.** Dependencies have to be inferred from imports.
-- **Phase 2 is commented out**, so the backbone was never actually fine-tuned.
-- **`extract_features_copy.py`** is a leftover duplicate and should go.
+- **`train.py` does not run end to end yet.** This is the first thing to fix:
+  - cached NIH batches carry no patch tokens, but `forward_from_features` requires them;
+  - cached labels have shape `(B,)`, but the loss expects `(B, 1)`;
+  - `train.py` calls `self.validate`, which `FastTrainer` does not define;
+  - the entry point feeds cached LIDC features to `_step_lidc_batch`, which expects raw images, so the live extraction described above is not wired in.
+- **Phase 2 is not called by `train.py`**, so that script never fine-tunes the backbone.
+- **Dependency versions are not pinned** in `requirements.txt`.
 - **Paths are hardcoded** in `FastV2.py` rather than read from config or environment.
-- **No fixed seed at the top level**, so runs are not reproducible end to end.
+- **Seeds are fixed** (`set_seed`, seed 42 in `config.py`), but GPU runs are not bit-for-bit reproducible.
 
 ---
 

@@ -49,6 +49,7 @@ from FastV2 import (
     _load_png,
     _resize_tensor_image,
     _extract_coords_from_row,
+    set_seed,
 )
 
 
@@ -163,10 +164,11 @@ def extract_lidc_features(
     Chaque image originale est augmentée repeat_factor fois (train seulement).
     Le split val utilise les images originales sans augmentation.
 
-    Taille estimée train (260 × 15 = 3900 samples) :
-      cls     : 3900 × 768     × 2 bytes ≈   6 MB
-      spatial : 3900 × 1369    × 768 × 2 ≈ 8.2 GB
-      heatmap : 3900 × 14 × 14 × 2 bytes ≈   2 MB
+    Le jeu LIDC a 113 images et 179 points annotés.
+    Taille estimée train, borne haute (179 × 15 = 2685 samples) :
+      cls     : 2685 × 768     × 2 bytes ≈   4 MB
+      spatial : 2685 × 1369    × 768 × 2 ≈ 5.6 GB
+      heatmap : 2685 × 14 × 14 × 2 bytes ≈   1 MB
     """
     D_cls = 768
     N_patch = 37 * 37  # = 1369  (ViT-B/14 sur image 518px → projeté 37×37)
@@ -353,6 +355,7 @@ def extract_lidc_features(
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device : {device}")
+    set_seed(config["seed"])
 
     # ── Configuration (config.py) ───────────────────────────────────────
     cache_dir = os.path.join(config["cache_dir"], "features")

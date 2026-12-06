@@ -39,6 +39,14 @@ LOCALIZATION_CSV = "../nodulocc_dataset/localization_labels.csv"
 CLASSIFICATION_CSV = "../nodulocc_dataset/classification_labels.csv"
 
 
+def set_seed(seed: int) -> None:
+    """Fixe les graines de random, numpy et torch pour rendre un run répétable."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
 # ============================================================================
 # UTILITAIRES DE CHARGEMENT D'IMAGES (inchangés)
 # ============================================================================
@@ -1544,6 +1552,7 @@ if __name__ == "__main__":
         "output_dir": "checkpoints_multitask_fast",
         "data_fraction": 0.1,  # ← 0.5 = 33K images, 0.25 = 16K, etc.
     }
+    set_seed(config["seed"])
 
     print("Config:")
     for k, v in config.items():
