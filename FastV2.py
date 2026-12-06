@@ -12,15 +12,14 @@ from rad_dino import RadDino
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Tuple, List, Optional, Dict
+from typing import Tuple, List, Dict
 import math
-from torch.utils.data import Dataset, DataLoader, random_split, TensorDataset
-from torch.amp import autocast, GradScaler
+from torch.utils.data import Dataset, DataLoader, random_split
+from torch.amp import GradScaler
 import torchvision.transforms.functional as TF
 import random
 
 import time
-from datetime import datetime
 import os
 import pandas as pd
 import numpy as np
@@ -34,7 +33,7 @@ from config import config as base_config
 
 
 LIDC_DIR = "../nodulocc_dataset/lidc_png_16_bit"
-NIH_DIR  = "../nodulocc_dataset/nih_filtered_images"
+NIH_DIR = "../nodulocc_dataset/nih_filtered_images"
 
 LOCALIZATION_CSV = "../nodulocc_dataset/localization_labels.csv"
 CLASSIFICATION_CSV = "../nodulocc_dataset/classification_labels.csv"
@@ -44,9 +43,11 @@ CLASSIFICATION_CSV = "../nodulocc_dataset/classification_labels.csv"
 # UTILITAIRES DE CHARGEMENT D'IMAGES (inchangés)
 # ============================================================================
 
+
 def _normalize_csv_path(p: str) -> str:
     p = str(p).strip().strip('"').strip("'")
     return os.path.basename(p)
+
 
 def _load_png(path: str) -> torch.Tensor:
     img = Image.open(path)
@@ -67,6 +68,7 @@ def _load_png(path: str) -> torch.Tensor:
     arr = np.clip(arr, 0.0, 1.0)
     return torch.from_numpy(arr).permute(2, 0, 1)
 
+
 def load_local_image(dataset: str, filename: str) -> torch.Tensor:
     base = LIDC_DIR if dataset.lower() == "lidc" else NIH_DIR
     img_path = os.path.join(base, filename)
@@ -74,28 +76,38 @@ def load_local_image(dataset: str, filename: str) -> torch.Tensor:
         raise FileNotFoundError(f"Image introuvable: {img_path}")
     return _load_png(img_path).unsqueeze(0)
 
+
 def _infer_filename_column(df: pd.DataFrame) -> str:
     candidates = [
-        "file_name", "filename", "image", "image_name", "image_id",
-        "path", "img_path", "image_path"
+        "file_name",
+        "filename",
+        "image",
+        "image_name",
+        "image_id",
+        "path",
+        "img_path",
+        "image_path",
     ]
     for c in candidates:
         if c in df.columns:
             return c
     raise ValueError(f"Colonne filename introuvable. Colonnes: {list(df.columns)}")
 
-def _extract_coords_from_row(row: pd.Series, img_w: int = 224, img_h: int = 224) -> List[Tuple[float, float]]:
+
+def _extract_coords_from_row(
+    row: pd.Series, img_w: int = 224, img_h: int = 224
+) -> List[Tuple[float, float]]:
     cols = {k.lower(): k for k in row.index}
     for xk, yk in [("x", "y"), ("x_center", "y_center"), ("xc", "yc")]:
         if xk in cols and yk in cols:
             x, y = float(row[cols[xk]]), float(row[cols[yk]])
             if x > 1.5 or y > 1.5:
                 x, y = x / max(img_w, 1), y / max(img_h, 1)
-            return [(max(0., min(1., x)), max(0., min(1., y)))]
+            return [(max(0.0, min(1.0, x)), max(0.0, min(1.0, y)))]
     bbox_keys = [
         ("xmin", "ymin", "xmax", "ymax"),
         ("x_min", "y_min", "x_max", "y_max"),
-        ("left", "top", "right", "bottom")
+        ("left", "top", "right", "bottom"),
     ]
     for a, b, c, d in bbox_keys:
         if a in cols and b in cols and c in cols and d in cols:
@@ -104,15 +116,18 @@ def _extract_coords_from_row(row: pd.Series, img_w: int = 224, img_h: int = 224)
             if max(xmax, ymax) > 1.5:
                 xmin, xmax = xmin / max(img_w, 1), xmax / max(img_w, 1)
                 ymin, ymax = ymin / max(img_h, 1), ymax / max(img_h, 1)
-            x = max(0., min(1., (xmin + xmax) / 2.))
-            y = max(0., min(1., (ymin + ymax) / 2.))
+            x = max(0.0, min(1.0, (xmin + xmax) / 2.0))
+            y = max(0.0, min(1.0, (ymin + ymax) / 2.0))
             return [(x, y)]
     return []
+
 
 def _resize_tensor_image(x: torch.Tensor, size: int = 224) -> torch.Tensor:
     if x.dim() != 3:
         raise ValueError(f"Attendu (C,H,W), reçu: {tuple(x.shape)}")
-    return F.interpolate(x.unsqueeze(0), size=(size, size), mode="bilinear", align_corners=False).squeeze(0)
+    return F.interpolate(
+        x.unsqueeze(0), size=(size, size), mode="bilinear", align_corners=False
+    ).squeeze(0)
 
 
 # ============================================================================
@@ -122,13 +137,13 @@ class Augmentor:
     """
     Augmentation violente pour les images de localisation (LIDC).
     Préserve et adapte les coordonnées de nodules selon les transformations.
-    
+
     Transformations GÉOMÉTRIQUES (modifient les coords) :
         - Flip horizontal / vertical
         - Rotation (±30°)
         - Translation
         - Zoom / Random Crop
-    
+
     Transformations PHOTOMÉTRIQUES (ne modifient PAS les coords) :
         - Contraste agressif (CLAHE-like, gamma)
         - Luminosité
@@ -157,8 +172,8 @@ class Augmentor:
         brightness_range: Tuple[float, float] = (0.5, 1.8),
         contrast_range: Tuple[float, float] = (0.4, 2.5),
         gamma_range: Tuple[float, float] = (0.4, 2.5),
-        rotate_range: float = 30.0,        
-        translate_range: float = 0.15,   
+        rotate_range: float = 30.0,
+        translate_range: float = 0.15,
         zoom_range: Tuple[float, float] = (0.75, 1.25),
         gaussian_noise_std: float = 0.05,
         salt_pepper_ratio: float = 0.02,
@@ -194,9 +209,7 @@ class Augmentor:
     # -----------------------------------------------------------------------
 
     def __call__(
-        self,
-        x: torch.Tensor,
-        coords: List[Tuple[float, float]]
+        self, x: torch.Tensor, coords: List[Tuple[float, float]]
     ) -> Tuple[torch.Tensor, List[Tuple[float, float]]]:
         """
         Applique l'augmentation à l'image ET met à jour les coordonnées.
@@ -262,8 +275,7 @@ class Augmentor:
 
         # Filtrer les coords qui seraient sorties de l'image
         new_coords = [
-            (cx, cy) for cx, cy in new_coords
-            if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0
+            (cx, cy) for cx, cy in new_coords if 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0
         ]
 
         return x, new_coords
@@ -289,10 +301,7 @@ class Augmentor:
         return x, new_coords
 
     def _rotate(
-        self,
-        x: torch.Tensor,
-        coords: List[Tuple[float, float]],
-        angle: float
+        self, x: torch.Tensor, coords: List[Tuple[float, float]], angle: float
     ) -> Tuple[torch.Tensor, List[Tuple[float, float]]]:
         """
         Rotation autour du centre de l'image.
@@ -326,7 +335,7 @@ class Augmentor:
         x: torch.Tensor,
         coords: List[Tuple[float, float]],
         tx: float,  # fraction [-1,1]
-        ty: float
+        ty: float,
     ) -> Tuple[torch.Tensor, List[Tuple[float, float]]]:
         """
         Translation : décale l'image et les coords.
@@ -344,7 +353,7 @@ class Augmentor:
             translate=[tx_px, ty_px],
             scale=1.0,
             shear=0,
-            interpolation=TF.InterpolationMode.BILINEAR
+            interpolation=TF.InterpolationMode.BILINEAR,
         )
         x_trans = TF.to_tensor(pil_img).to(x.device)
 
@@ -354,13 +363,10 @@ class Augmentor:
         return x_trans, new_coords
 
     def _zoom(
-        self,
-        x: torch.Tensor,
-        coords: List[Tuple[float, float]],
-        zoom_factor: float
+        self, x: torch.Tensor, coords: List[Tuple[float, float]], zoom_factor: float
     ) -> Tuple[torch.Tensor, List[Tuple[float, float]]]:
         """
-        Zoom centré : 
+        Zoom centré :
         - zoom > 1 → agrandissement (crop central puis resize)
         - zoom < 1 → rétrécissement (padding puis resize)
         """
@@ -370,15 +376,15 @@ class Augmentor:
             # Crop central de taille (H/zoom, W/zoom) puis resize
             crop_h = int(H / zoom_factor)
             crop_w = int(W / zoom_factor)
-            top  = (H - crop_h) // 2
+            top = (H - crop_h) // 2
             left = (W - crop_w) // 2
 
-            x_cropped = x[:, top:top+crop_h, left:left+crop_w]
+            x_cropped = x[:, top : top + crop_h, left : left + crop_w]
             x_zoomed = F.interpolate(
                 x_cropped.unsqueeze(0),
                 size=(H, W),
-                mode='bilinear',
-                align_corners=False
+                mode="bilinear",
+                align_corners=False,
             ).squeeze(0)
 
             # Coords : ramener dans le crop puis normaliser
@@ -399,15 +405,17 @@ class Augmentor:
             x_small = F.interpolate(
                 x.unsqueeze(0),
                 size=(new_h, new_w),
-                mode='bilinear',
-                align_corners=False
+                mode="bilinear",
+                align_corners=False,
             ).squeeze(0)
 
             # Padding pour retrouver H x W
-            pad_top  = (H - new_h) // 2
+            pad_top = (H - new_h) // 2
             pad_left = (W - new_w) // 2
             x_zoomed = torch.zeros_like(x)
-            x_zoomed[:, pad_top:pad_top+new_h, pad_left:pad_left+new_w] = x_small
+            x_zoomed[:, pad_top : pad_top + new_h, pad_left : pad_left + new_w] = (
+                x_small
+            )
 
             # Coords : l'image est réduite et centrée
             new_coords = []
@@ -440,7 +448,7 @@ class Augmentor:
         gamma < 1 → éclaircit, gamma > 1 → assombrit
         """
         x = torch.clamp(x, 1e-8, 1.0)
-        return x ** gamma
+        return x**gamma
 
     def _gaussian_blur(self, x: torch.Tensor, sigma: float) -> torch.Tensor:
         """Flou gaussien avec kernel calculé dynamiquement."""
@@ -451,7 +459,7 @@ class Augmentor:
 
         # Créer kernel gaussien 2D
         coords_1d = torch.arange(kernel_size, dtype=torch.float32) - kernel_size // 2
-        g = torch.exp(-coords_1d**2 / (2 * sigma**2))
+        g = torch.exp(-(coords_1d**2) / (2 * sigma**2))
         g = g / g.sum()
         kernel_2d = g.outer(g)  # (k, k)
 
@@ -459,12 +467,7 @@ class Augmentor:
         kernel = kernel_2d.unsqueeze(0).unsqueeze(0).expand(C, 1, -1, -1).to(x.device)
 
         padding = kernel_size // 2
-        x_blur = F.conv2d(
-            x.unsqueeze(0),
-            kernel,
-            padding=padding,
-            groups=C
-        ).squeeze(0)
+        x_blur = F.conv2d(x.unsqueeze(0), kernel, padding=padding, groups=C).squeeze(0)
 
         return x_blur
 
@@ -500,6 +503,7 @@ class Augmentor:
 # DATASET UNIFIÉ LIDC + NIH
 # ============================================================================
 
+
 class LungMultiSourceDataset(Dataset):
     def __init__(
         self,
@@ -509,8 +513,8 @@ class LungMultiSourceDataset(Dataset):
         classification_csv: str = CLASSIFICATION_CSV,
         image_size: int = 224,
         augment: bool = False,
-        augment_lidc_only: bool = True,      
-        lidc_repeat_factor: int = 10,          
+        augment_lidc_only: bool = True,
+        lidc_repeat_factor: int = 10,
     ):
         super().__init__()
         self.lidc_dir = lidc_dir
@@ -561,13 +565,15 @@ class LungMultiSourceDataset(Dataset):
 
         # Répétition des samples LIDC pour équilibrer
         lidc_samples = [s for s in self.samples if s["dataset"] == "lidc"]
-        nih_samples  = [s for s in self.samples if s["dataset"] == "nih"]
+        nih_samples = [s for s in self.samples if s["dataset"] == "nih"]
 
         # On répète les LIDC
         self.samples = lidc_samples * lidc_repeat_factor + nih_samples
 
         print(f"Dataset après répétition LIDC x{lidc_repeat_factor}:")
-        print(f"  LIDC: {len(lidc_samples) * lidc_repeat_factor} ({len(lidc_samples)} uniques x{lidc_repeat_factor})")
+        print(
+            f"  LIDC: {len(lidc_samples) * lidc_repeat_factor} ({len(lidc_samples)} uniques x{lidc_repeat_factor})"
+        )
         print(f"  NIH : {len(nih_samples)}")
         print(f"  Total: {len(self.samples)}")
 
@@ -588,7 +594,11 @@ class LungMultiSourceDataset(Dataset):
             y_raw = row[label_col]
             if isinstance(y_raw, str):
                 y_str = y_raw.strip().lower()
-                y = 0.0 if y_str in {"0", "false", "no", "no finding", "nofinding"} else 1.0
+                y = (
+                    0.0
+                    if y_str in {"0", "false", "no", "no finding", "nofinding"}
+                    else 1.0
+                )
             else:
                 y = float(y_raw)
                 y = 1.0 if y >= 0.5 else 0.0
@@ -620,6 +630,7 @@ class LungMultiSourceDataset(Dataset):
             "path": path,
         }
 
+
 def multitask_collate_fn(batch: List[Dict]):
     images = torch.stack([b["image"] for b in batch])
     labels = torch.stack([b["label"] for b in batch])
@@ -633,8 +644,12 @@ def multitask_collate_fn(batch: List[Dict]):
 
 
 def create_optimized_dataloaders(
-    batch_size=64, num_workers=8, image_size=224,
-    val_split=0.15, test_split=0.15, augment_train=True,
+    batch_size=64,
+    num_workers=8,
+    image_size=224,
+    val_split=0.15,
+    test_split=0.15,
+    augment_train=True,
     data_fraction=0.2,
 ):
     full_ds = LungMultiSourceDataset(image_size=image_size, augment=False)
@@ -647,7 +662,9 @@ def create_optimized_dataloaders(
         indices = torch.randperm(n_total, generator=g_sub)[:n_keep].tolist()
         full_ds = torch.utils.data.Subset(full_ds, indices)
         n_total = n_keep
-        print(f"⚡ Sous-échantillonnage: {n_keep}/{len(full_ds.dataset)} images ({data_fraction*100:.0f}%)")
+        print(
+            f"⚡ Sous-échantillonnage: {n_keep}/{len(full_ds.dataset)} images ({data_fraction * 100:.0f}%)"
+        )
 
     n_test = max(1, int(n_total * test_split))
     n_val = max(1, int(n_total * val_split))
@@ -655,15 +672,20 @@ def create_optimized_dataloaders(
 
     print(f"Split: train={n_train} | val={n_val} | test={n_test}")
     g = torch.Generator().manual_seed(42)
-    train_ds, val_ds, test_ds = random_split(full_ds, [n_train, n_val, n_test], generator=g)
+    train_ds, val_ds, test_ds = random_split(
+        full_ds, [n_train, n_val, n_test], generator=g
+    )
 
     if augment_train:
         # Gérer le cas Subset (data_fraction < 1.0)
-        base_ds = full_ds.dataset if isinstance(full_ds, torch.utils.data.Subset) else full_ds
+        base_ds = (
+            full_ds.dataset if isinstance(full_ds, torch.utils.data.Subset) else full_ds
+        )
         base_ds.augment = True
 
     kw = dict(
-        batch_size=batch_size, num_workers=num_workers,
+        batch_size=batch_size,
+        num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         collate_fn=multitask_collate_fn,
         persistent_workers=num_workers > 0,
@@ -678,6 +700,7 @@ def create_optimized_dataloaders(
 # ============================================================================
 # HEATMAP VECTORISÉE SUR GPU (remplace la boucle Python)
 # ============================================================================
+
 
 class GaussianHeatmapGenerator:
     """Génère des heatmaps gaussiennes — version vectorisée."""
@@ -702,7 +725,10 @@ class GaussianHeatmapGenerator:
         y_grid, x_grid = self._get_grid(device)
         heatmap = torch.zeros((H, W), device=device)
         for x_n, y_n in nodule_coords:
-            g = torch.exp(-((x_grid - x_n * W) ** 2 + (y_grid - y_n * H) ** 2) / (2 * self.sigma ** 2))
+            g = torch.exp(
+                -((x_grid - x_n * W) ** 2 + (y_grid - y_n * H) ** 2)
+                / (2 * self.sigma**2)
+            )
             heatmap = torch.maximum(heatmap, g)
         return heatmap.unsqueeze(0)
 
@@ -713,6 +739,7 @@ class GaussianHeatmapGenerator:
 # ============================================================================
 # ARCHITECTURE DU MODÈLE (identique)
 # ============================================================================
+
 
 class SharedProjector(nn.Module):
     def __init__(self, input_dim, output_dim, dropout=0.3):
@@ -742,12 +769,14 @@ class ClassificationHead(nn.Module):
         layers = []
         dims = [input_dim] + hidden_dims
         for i in range(len(dims) - 1):
-            layers.extend([
-                nn.Linear(dims[i], dims[i+1]),
-                nn.BatchNorm1d(dims[i+1]),
-                nn.ReLU(inplace=True),
-                nn.Dropout(dropout),
-            ])
+            layers.extend(
+                [
+                    nn.Linear(dims[i], dims[i + 1]),
+                    nn.BatchNorm1d(dims[i + 1]),
+                    nn.ReLU(inplace=True),
+                    nn.Dropout(dropout),
+                ]
+            )
         layers.append(nn.Linear(dims[-1], 1))
         self.classifier = nn.Sequential(*layers)
 
@@ -756,8 +785,14 @@ class ClassificationHead(nn.Module):
 
 
 class LocalizationHead(nn.Module):
-    def __init__(self, input_channels=512, input_spatial_size=37,
-                 decoder_channels=[512, 256, 128, 64], output_size=224, dropout=0.3):
+    def __init__(
+        self,
+        input_channels=512,
+        input_spatial_size=37,
+        decoder_channels=[512, 256, 128, 64],
+        output_size=224,
+        dropout=0.3,
+    ):
         super().__init__()
         self.input_channels = input_channels
         self.input_spatial_size = input_spatial_size
@@ -766,14 +801,18 @@ class LocalizationHead(nn.Module):
         decoder_layers = []
         prev_ch = input_channels
         for i, out_ch in enumerate(decoder_channels):
-            decoder_layers.extend([
-                nn.Conv2d(prev_ch, out_ch, 3, padding=1),
-                nn.BatchNorm2d(out_ch),
-                nn.GELU(),
-                nn.Dropout2d(dropout),
-            ])
+            decoder_layers.extend(
+                [
+                    nn.Conv2d(prev_ch, out_ch, 3, padding=1),
+                    nn.BatchNorm2d(out_ch),
+                    nn.GELU(),
+                    nn.Dropout2d(dropout),
+                ]
+            )
             if i < len(decoder_channels) - 1:
-                decoder_layers.append(nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False))
+                decoder_layers.append(
+                    nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+                )
             prev_ch = out_ch
         self.decoder = nn.Sequential(*decoder_layers)
         self.final_conv = nn.Sequential(
@@ -782,12 +821,21 @@ class LocalizationHead(nn.Module):
             nn.GELU(),
             nn.Conv2d(32, 1, 1),
         )
-        self.final_upsample = nn.Upsample(size=(output_size, output_size), mode='bilinear', align_corners=False)
+        self.final_upsample = nn.Upsample(
+            size=(output_size, output_size), mode="bilinear", align_corners=False
+        )
 
     def forward(self, x):
-        if x.shape[2] != self.input_spatial_size or x.shape[3] != self.input_spatial_size:
-            x = F.interpolate(x, size=(self.input_spatial_size, self.input_spatial_size),
-                              mode='bilinear', align_corners=False)
+        if (
+            x.shape[2] != self.input_spatial_size
+            or x.shape[3] != self.input_spatial_size
+        ):
+            x = F.interpolate(
+                x,
+                size=(self.input_spatial_size, self.input_spatial_size),
+                mode="bilinear",
+                align_corners=False,
+            )
         x = self.decoder(x)
         return self.final_upsample(self.final_conv(x))
 
@@ -796,9 +844,15 @@ class ChestXRayMultiTask(nn.Module):
     """Architecture multi-task complète (identique à l'original)."""
 
     def __init__(
-        self, encoder, embed_dim=768, num_patches=1369, output_size=224,
-        shared_hidden=512, classification_hidden=[256, 128],
-        localization_channels=[512, 256, 128, 64], dropout=0.3,
+        self,
+        encoder,
+        embed_dim=768,
+        num_patches=1369,
+        output_size=224,
+        shared_hidden=512,
+        classification_hidden=[256, 128],
+        localization_channels=[512, 256, 128, 64],
+        dropout=0.3,
     ):
         super().__init__()
         self.encoder = encoder
@@ -810,9 +864,15 @@ class ChestXRayMultiTask(nn.Module):
 
         self.shared_cls_proj = SharedProjector(embed_dim, shared_hidden, dropout)
         self.shared_patch_proj = SharedProjector(embed_dim, shared_hidden, dropout)
-        self.classification_head = ClassificationHead(shared_hidden, classification_hidden, dropout)
+        self.classification_head = ClassificationHead(
+            shared_hidden, classification_hidden, dropout
+        )
         self.localization_head = LocalizationHead(
-            shared_hidden, self.patch_grid_size, localization_channels, output_size, dropout
+            shared_hidden,
+            self.patch_grid_size,
+            localization_channels,
+            output_size,
+            dropout,
         )
 
     def forward(self, x):
@@ -826,19 +886,16 @@ class ChestXRayMultiTask(nn.Module):
 
         if spatial.dim() == 4:
             B, C, H, W = spatial.shape
-            patch_emb  = spatial.flatten(2).transpose(1, 2)   # (B, N, D)
+            patch_emb = spatial.flatten(2).transpose(1, 2)  # (B, N, D)
         else:
-            patch_emb  = spatial                               # (B, N, D)
-            B          = spatial.shape[0]
-            N          = spatial.shape[1]
-            H = W      = int(round(N ** 0.5))  
+            patch_emb = spatial  # (B, N, D)
+            N = spatial.shape[1]
+            H = W = int(round(N**0.5))
 
         cls_shared = self.shared_cls_proj(cls_emb)
         patch_shared = self.shared_patch_proj(patch_emb)
         cls_logits = self.classification_head(cls_shared)
-        patch_2d = patch_shared.transpose(1, 2).reshape(
-            patch_shared.size(0), -1, H, W
-        )
+        patch_2d = patch_shared.transpose(1, 2).reshape(patch_shared.size(0), -1, H, W)
         heatmap = self.localization_head(patch_2d)
         return cls_logits, heatmap, cls_emb
 
@@ -873,9 +930,17 @@ class ChestXRayMultiTask(nn.Module):
 # LOSS (identique)
 # ============================================================================
 
+
 class MultiTaskLoss(nn.Module):
-    def __init__(self, lambda_cls=1.0, lambda_loc=2.0, lambda_smooth=0.1,
-                 use_focal_loss=True, focal_alpha=0.9, focal_gamma=2.0):
+    def __init__(
+        self,
+        lambda_cls=1.0,
+        lambda_loc=2.0,
+        lambda_smooth=0.1,
+        use_focal_loss=True,
+        focal_alpha=0.9,
+        focal_gamma=2.0,
+    ):
         super().__init__()
         self.lambda_cls = lambda_cls
         self.lambda_loc = lambda_loc
@@ -887,9 +952,17 @@ class MultiTaskLoss(nn.Module):
     def forward(self, cls_logits, pred_heatmaps, cls_targets, target_heatmaps):
         # Classification
         if self.use_focal_loss:
-            bce = F.binary_cross_entropy_with_logits(cls_logits, cls_targets, reduction='none')
-            pt = torch.where(cls_targets == 1, torch.sigmoid(cls_logits), 1 - torch.sigmoid(cls_logits))
-            alpha = torch.where(cls_targets == 1, self.focal_alpha, 1 - self.focal_alpha)
+            bce = F.binary_cross_entropy_with_logits(
+                cls_logits, cls_targets, reduction="none"
+            )
+            pt = torch.where(
+                cls_targets == 1,
+                torch.sigmoid(cls_logits),
+                1 - torch.sigmoid(cls_logits),
+            )
+            alpha = torch.where(
+                cls_targets == 1, self.focal_alpha, 1 - self.focal_alpha
+            )
             cls_loss = (alpha * (1 - pt) ** self.focal_gamma * bce).mean()
         else:
             cls_loss = F.binary_cross_entropy_with_logits(cls_logits, cls_targets)
@@ -898,19 +971,27 @@ class MultiTaskLoss(nn.Module):
         pos_mask = (cls_targets > 0.5).squeeze(1)
         if pos_mask.sum() > 0:
             pred_pos, tgt_pos = pred_heatmaps[pos_mask], target_heatmaps[pos_mask]
-            loc_loss = F.binary_cross_entropy_with_logits(pred_pos, tgt_pos, reduction='mean')
+            loc_loss = F.binary_cross_entropy_with_logits(
+                pred_pos, tgt_pos, reduction="mean"
+            )
             smooth_loss = (
-                torch.abs(pred_pos[:, :, 1:, :] - pred_pos[:, :, :-1, :]).mean() +
-                torch.abs(pred_pos[:, :, :, 1:] - pred_pos[:, :, :, :-1]).mean()
+                torch.abs(pred_pos[:, :, 1:, :] - pred_pos[:, :, :-1, :]).mean()
+                + torch.abs(pred_pos[:, :, :, 1:] - pred_pos[:, :, :, :-1]).mean()
             )
         else:
             loc_loss = torch.tensor(0.0, device=cls_logits.device)
             smooth_loss = torch.tensor(0.0, device=cls_logits.device)
 
-        total = self.lambda_cls * cls_loss + self.lambda_loc * loc_loss + self.lambda_smooth * smooth_loss
+        total = (
+            self.lambda_cls * cls_loss
+            + self.lambda_loc * loc_loss
+            + self.lambda_smooth * smooth_loss
+        )
         return total, {
-            "total": total.item(), "classification": cls_loss.item(),
-            "localization": loc_loss.item(), "smoothness": smooth_loss.item(),
+            "total": total.item(),
+            "classification": cls_loss.item(),
+            "localization": loc_loss.item(),
+            "smoothness": smooth_loss.item(),
         }
 
 
@@ -925,6 +1006,7 @@ class MultiTaskLoss(nn.Module):
 
 #
 
+
 def extract_and_cache_features(
     encoder: nn.Module,
     dataloader: DataLoader,
@@ -937,7 +1019,7 @@ def extract_and_cache_features(
     """
     Extrait les features et les écrit directement sur disque en float16 (numpy memmap).
     Ne garde RIEN en RAM.
-    
+
     Retourne le chemin du cache_dir pour construire le CachedFeatureDataset.
     """
     cls_path = os.path.join(cache_dir, f"{split_name}_cls.npy")
@@ -947,8 +1029,11 @@ def extract_and_cache_features(
     meta_path = os.path.join(cache_dir, f"{split_name}_meta.json")
 
     # Vérifier si cache existe déjà
-    if all(os.path.exists(p) for p in [cls_path, patch_path, labels_path, coords_path, meta_path]):
-        with open(meta_path, 'r') as f:
+    if all(
+        os.path.exists(p)
+        for p in [cls_path, patch_path, labels_path, coords_path, meta_path]
+    ):
+        with open(meta_path, "r") as f:
             meta = json.load(f)
         n = meta["num_samples"]
         size_gb = (os.path.getsize(cls_path) + os.path.getsize(patch_path)) / 1e9
@@ -962,9 +1047,15 @@ def extract_and_cache_features(
     print(f"    {n_total} échantillons à extraire")
 
     # Pré-allouer les fichiers memmap
-    cls_mmap = np.memmap(cls_path, dtype=np.float16, mode='w+', shape=(n_total, embed_dim))
-    patch_mmap = np.memmap(patch_path, dtype=np.float16, mode='w+', shape=(n_total, num_patches, embed_dim))
-    labels_mmap = np.memmap(labels_path, dtype=np.float32, mode='w+', shape=(n_total, 1))
+    cls_mmap = np.memmap(
+        cls_path, dtype=np.float16, mode="w+", shape=(n_total, embed_dim)
+    )
+    patch_mmap = np.memmap(
+        patch_path, dtype=np.float16, mode="w+", shape=(n_total, num_patches, embed_dim)
+    )
+    labels_mmap = np.memmap(
+        labels_path, dtype=np.float32, mode="w+", shape=(n_total, 1)
+    )
     all_coords = []
 
     encoder.eval()
@@ -977,7 +1068,7 @@ def extract_and_cache_features(
             B = images.size(0)
             images = images.to(device)
 
-            with torch.amp.autocast('cuda'):
+            with torch.amp.autocast("cuda"):
                 cls_emb, spatial = encoder(images)
 
             if spatial.dim() == 4:
@@ -986,9 +1077,9 @@ def extract_and_cache_features(
                 patch_emb = spatial
 
             # Écrire directement sur disque en float16
-            cls_mmap[offset:offset+B] = cls_emb.cpu().half().numpy()
-            patch_mmap[offset:offset+B] = patch_emb.cpu().half().numpy()
-            labels_mmap[offset:offset+B] = labels.numpy()
+            cls_mmap[offset : offset + B] = cls_emb.cpu().half().numpy()
+            patch_mmap[offset : offset + B] = patch_emb.cpu().half().numpy()
+            labels_mmap[offset : offset + B] = labels.numpy()
             all_coords.extend(coords_batch)
 
             offset += B
@@ -996,7 +1087,9 @@ def extract_and_cache_features(
             if (i + 1) % 50 == 0 or (i + 1) == total_batches:
                 elapsed = time.time() - start
                 speed = offset / elapsed
-                print(f"    [{i+1}/{total_batches}] {speed:.0f} img/s | {offset}/{n_total}")
+                print(
+                    f"    [{i + 1}/{total_batches}] {speed:.0f} img/s | {offset}/{n_total}"
+                )
 
     # Flush
     cls_mmap.flush()
@@ -1005,20 +1098,26 @@ def extract_and_cache_features(
     del cls_mmap, patch_mmap, labels_mmap
 
     # Sauvegarder coords (petit) et metadata
-    with open(coords_path, 'wb') as f:
+    with open(coords_path, "wb") as f:
         pickle.dump(all_coords, f)
-    with open(meta_path, 'w') as f:
-        json.dump({
-            "num_samples": n_total,
-            "embed_dim": embed_dim,
-            "num_patches": num_patches,
-        }, f)
+    with open(meta_path, "w") as f:
+        json.dump(
+            {
+                "num_samples": n_total,
+                "embed_dim": embed_dim,
+                "num_patches": num_patches,
+            },
+            f,
+        )
 
     elapsed = time.time() - start
     size_gb = (os.path.getsize(cls_path) + os.path.getsize(patch_path)) / 1e9
-    print(f"  ✓ Features extraites: {n_total} images en {elapsed:.1f}s ({size_gb:.1f} GB sur disque)")
+    print(
+        f"  ✓ Features extraites: {n_total} images en {elapsed:.1f}s ({size_gb:.1f} GB sur disque)"
+    )
 
     return cache_dir, split_name, n_total
+
 
 class CachedFeatureDataset(Dataset):
     """
@@ -1031,30 +1130,32 @@ class CachedFeatureDataset(Dataset):
 
     def __init__(self, cache_dir: str, split: str):
         self.cache_dir = cache_dir
-        self.split     = split
+        self.split = split
 
         meta_path = os.path.join(cache_dir, f"{split}_meta.json")
         if not os.path.exists(meta_path):
             raise FileNotFoundError(
-                f"Meta introuvable : {meta_path}\n"
-                f"Lance feature_extraction.py d'abord."
+                f"Meta introuvable : {meta_path}\nLance feature_extraction.py d'abord."
             )
 
         with open(meta_path) as f:
             self.meta = json.load(f)
 
-        N        = self.meta["N"]
-        D_cls    = self.meta["D_cls"]
-        source   = self.meta.get("source", "NIH")
+        N = self.meta["N"]
+        D_cls = self.meta["D_cls"]
 
         # ── cls_token (commun NIH + LIDC) ────────────────────────────
         self.cls_data = np.memmap(
             os.path.join(cache_dir, f"{split}_cls.bin"),
-            dtype='float16', mode='r', shape=(N, D_cls)
+            dtype="float16",
+            mode="r",
+            shape=(N, D_cls),
         )
         self.labels = np.memmap(
             os.path.join(cache_dir, f"{split}_labels.bin"),
-            dtype='float32', mode='r', shape=(N,)
+            dtype="float32",
+            mode="r",
+            shape=(N,),
         )
 
         # ── spatial + heatmap (LIDC seulement) ───────────────────────
@@ -1066,7 +1167,9 @@ class CachedFeatureDataset(Dataset):
             D_patch = self.meta["D_patch"]
             self.spatial_data = np.memmap(
                 os.path.join(cache_dir, f"{split}_spatial.bin"),
-                dtype='float16', mode='r', shape=(N, N_patch, D_patch)
+                dtype="float16",
+                mode="r",
+                shape=(N, N_patch, D_patch),
             )
 
         if self.has_heatmap:
@@ -1074,7 +1177,9 @@ class CachedFeatureDataset(Dataset):
             W = self.meta["W_heatmap"]
             self.heatmap_data = np.memmap(
                 os.path.join(cache_dir, f"{split}_heatmaps.bin"),
-                dtype='float16', mode='r', shape=(N, H, W)
+                dtype="float16",
+                mode="r",
+                shape=(N, H, W),
             )
             coords_path = os.path.join(cache_dir, f"{split}_coords.json")
             with open(coords_path) as f:
@@ -1082,33 +1187,31 @@ class CachedFeatureDataset(Dataset):
         else:
             self.coords_list = None
 
-        print(f"CachedFeatureDataset [{split}] : {N} samples "
-              f"| spatial={'✓' if self.has_spatial else '✗'} "
-              f"| heatmap={'✓' if self.has_heatmap else '✗'}")
+        print(
+            f"CachedFeatureDataset [{split}] : {N} samples "
+            f"| spatial={'✓' if self.has_spatial else '✗'} "
+            f"| heatmap={'✓' if self.has_heatmap else '✗'}"
+        )
 
     def __len__(self) -> int:
         return self.meta["N"]
 
     def __getitem__(self, idx: int) -> dict:
         item = {
-            "cls_token": torch.from_numpy(
-                self.cls_data[idx].astype('float32')),
-            "label": torch.tensor(
-                float(self.labels[idx]), dtype=torch.float32),
+            "cls_token": torch.from_numpy(self.cls_data[idx].astype("float32")),
+            "label": torch.tensor(float(self.labels[idx]), dtype=torch.float32),
             "has_spatial": self.has_spatial,
         }
 
         if self.has_spatial:
-            item["spatial"] = torch.from_numpy(
-                self.spatial_data[idx].astype('float32'))
+            item["spatial"] = torch.from_numpy(self.spatial_data[idx].astype("float32"))
 
         if self.has_heatmap:
-            item["heatmap"] = torch.from_numpy(
-                self.heatmap_data[idx].astype('float32'))
+            item["heatmap"] = torch.from_numpy(self.heatmap_data[idx].astype("float32"))
             item["coords"] = self.coords_list[idx]
         else:
-            item["heatmap"] = torch.zeros(1)   # placeholder
-            item["coords"]  = []
+            item["heatmap"] = torch.zeros(1)  # placeholder
+            item["coords"] = []
 
         return item
 
@@ -1121,23 +1224,23 @@ def cached_collate_fn(batch: list) -> dict:
     donc tous les items d'un batch ont le même has_spatial.
     """
     cls_tokens = torch.stack([b["cls_token"] for b in batch])
-    labels     = torch.stack([b["label"]     for b in batch])
+    labels = torch.stack([b["label"] for b in batch])
     has_spatial = batch[0]["has_spatial"]
 
     out = {
-        "cls_token":   cls_tokens,
-        "label":       labels,
+        "cls_token": cls_tokens,
+        "label": labels,
         "has_spatial": has_spatial,
     }
 
     if has_spatial:
         out["spatial"] = torch.stack([b["spatial"] for b in batch])
         out["heatmap"] = torch.stack([b["heatmap"] for b in batch])
-        out["coords"]  = [b["coords"] for b in batch]
+        out["coords"] = [b["coords"] for b in batch]
     else:
         out["spatial"] = None
         out["heatmap"] = None
-        out["coords"]  = [[] for _ in batch]
+        out["coords"] = [[] for _ in batch]
 
     return out
 
@@ -1146,11 +1249,19 @@ def cached_collate_fn(batch: list) -> dict:
 # TRAINER RAPIDE
 # ============================================================================
 
+
 class FastTrainer:
     """Trainer optimisé : Phase 1 sur features cachées, Phase 2 end-to-end."""
 
-    def __init__(self, model, criterion, heatmap_generator, device,
-                 output_dir="checkpoints_multitask_fast", grad_clip_norm=1.0):
+    def __init__(
+        self,
+        model,
+        criterion,
+        heatmap_generator,
+        device,
+        output_dir="checkpoints_multitask_fast",
+        grad_clip_norm=1.0,
+    ):
         self.model = model
         self.criterion = criterion
         self.heatmap_gen = heatmap_generator
@@ -1160,7 +1271,7 @@ class FastTrainer:
         os.makedirs(output_dir, exist_ok=True)
 
         self.history = defaultdict(list)
-        self.best_val_loss = float('inf')
+        self.best_val_loss = float("inf")
         self.best_epoch = 0
 
     # ------ PHASE 1 : Entraînement sur features cachées ------
@@ -1175,9 +1286,9 @@ class FastTrainer:
         early_stopping_patience: int = 7,
     ):
         """Phase 1 : heads seulement, pas d'encoder dans la boucle."""
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print(f"PHASE 1 — ENTRAÎNEMENT SUR FEATURES CACHÉES ({num_epochs} epochs)")
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
         scaler = GradScaler()
         patience_ctr = 0
@@ -1197,14 +1308,18 @@ class FastTrainer:
                 patch_emb = patch_emb.to(self.device)
                 labels = labels.to(self.device)
 
-                with torch.amp.autocast('cuda'):
-                    cls_logits, heatmap = self.model.forward_from_features(cls_emb, patch_emb)
+                with torch.amp.autocast("cuda"):
+                    cls_logits, heatmap = self.model.forward_from_features(
+                        cls_emb, patch_emb
+                    )
                     target_hm = self.heatmap_gen.batch_generate(coords, self.device)
                     loss, ld = self.criterion(cls_logits, heatmap, labels, target_hm)
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), self.grad_clip_norm
+                )
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -1245,9 +1360,11 @@ class FastTrainer:
                 patience_ctr += 1
 
             marker = " ★" if improved else ""
-            print(f"  Epoch {epoch:2d}/{num_epochs} | "
-                  f"Train {avg_tl:.4f} | Val {val_metrics['val_loss']:.4f} | "
-                  f"{elapsed:.0f}s{marker}")
+            print(
+                f"  Epoch {epoch:2d}/{num_epochs} | "
+                f"Train {avg_tl:.4f} | Val {val_metrics['val_loss']:.4f} | "
+                f"{elapsed:.0f}s{marker}"
+            )
 
             if patience_ctr >= early_stopping_patience:
                 print(f"  ⚠ Early stopping (patience={early_stopping_patience})")
@@ -1266,9 +1383,15 @@ class FastTrainer:
             cls_logits, heatmap = self.model.forward_from_features(cls_emb, patch_emb)
             target_hm = self.heatmap_gen.batch_generate(coords, self.device)
             _, ld = self.criterion(cls_logits, heatmap, labels, target_hm)
-            total += ld["total"]; cls_l += ld["classification"]; loc_l += ld["localization"]
+            total += ld["total"]
+            cls_l += ld["classification"]
+            loc_l += ld["localization"]
             n += 1
-        return {"val_loss": total/n, "val_cls_loss": cls_l/n, "val_loc_loss": loc_l/n}
+        return {
+            "val_loss": total / n,
+            "val_cls_loss": cls_l / n,
+            "val_loc_loss": loc_l / n,
+        }
 
     # ------ PHASE 2 : Fine-tuning end-to-end ------
 
@@ -1283,9 +1406,9 @@ class FastTrainer:
         log_interval: int = 50,
     ):
         """Phase 2 : dégel partiel encoder, entraînement end-to-end."""
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print(f"PHASE 2 — FINE-TUNING END-TO-END ({num_epochs} epochs)")
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
         scaler = GradScaler()
         patience_ctr = 0
@@ -1301,14 +1424,16 @@ class FastTrainer:
                 images = images.to(self.device)
                 labels = labels.to(self.device)
 
-                with torch.amp.autocast('cuda'):
+                with torch.amp.autocast("cuda"):
                     cls_logits, heatmap, _ = self.model(images)
                     target_hm = self.heatmap_gen.batch_generate(coords, self.device)
                     loss, ld = self.criterion(cls_logits, heatmap, labels, target_hm)
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(), self.grad_clip_norm
+                )
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -1318,8 +1443,10 @@ class FastTrainer:
 
                 if i % log_interval == 0:
                     elapsed = time.time() - t0
-                    print(f"    [{i}/{len(train_loader)}] loss={ld['total']:.4f} "
-                          f"({i * images.size(0) / elapsed:.0f} img/s)")
+                    print(
+                        f"    [{i}/{len(train_loader)}] loss={ld['total']:.4f} "
+                        f"({i * images.size(0) / elapsed:.0f} img/s)"
+                    )
 
             # Validation (end-to-end)
             val_m = self._validate_e2e(val_loader)
@@ -1343,12 +1470,14 @@ class FastTrainer:
                 patience_ctr += 1
 
             marker = " ★" if improved else ""
-            print(f"  Epoch {epoch}/{num_epochs} | "
-                  f"Train {avg_tl:.4f} | Val {val_m['val_loss']:.4f} | "
-                  f"{elapsed:.0f}s{marker}")
+            print(
+                f"  Epoch {epoch}/{num_epochs} | "
+                f"Train {avg_tl:.4f} | Val {val_m['val_loss']:.4f} | "
+                f"{elapsed:.0f}s{marker}"
+            )
 
             if patience_ctr >= early_stopping_patience:
-                print(f"  ⚠ Early stopping")
+                print("  ⚠ Early stopping")
                 break
 
     @torch.no_grad()
@@ -1361,20 +1490,29 @@ class FastTrainer:
             cls_logits, heatmap, _ = self.model(images)
             target_hm = self.heatmap_gen.batch_generate(coords, self.device)
             _, ld = self.criterion(cls_logits, heatmap, labels, target_hm)
-            total += ld["total"]; cls_l += ld["classification"]; loc_l += ld["localization"]
+            total += ld["total"]
+            cls_l += ld["classification"]
+            loc_l += ld["localization"]
             n += 1
-        return {"val_loss": total/n, "val_cls_loss": cls_l/n, "val_loc_loss": loc_l/n}
+        return {
+            "val_loss": total / n,
+            "val_cls_loss": cls_l / n,
+            "val_loc_loss": loc_l / n,
+        }
 
     def _save(self, filename, epoch):
-        torch.save({
-            "epoch": epoch,
-            "model_state_dict": self.model.state_dict(),
-            "best_val_loss": self.best_val_loss,
-        }, os.path.join(self.output_dir, filename))
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": self.model.state_dict(),
+                "best_val_loss": self.best_val_loss,
+            },
+            os.path.join(self.output_dir, filename),
+        )
 
     def save_history(self):
         path = os.path.join(self.output_dir, "training_history.json")
-        with open(path, 'w') as f:
+        with open(path, "w") as f:
             json.dump(dict(self.history), f, indent=2)
         print(f"✓ Historique: {path}")
 
@@ -1384,25 +1522,27 @@ class FastTrainer:
 # ============================================================================
 
 if __name__ == "__main__":
-    print("\n" + "="*70)
+    print("\n" + "=" * 70)
     print("CHEST X-RAY MULTI-TASK — VERSION RAPIDE (< 1h)")
-    print("="*70 + "\n")
+    print("=" * 70 + "\n")
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
     if torch.cuda.is_available():
         print(f"GPU: {torch.cuda.get_device_name(0)}")
-        print(f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB\n")
+        print(
+            f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB\n"
+        )
 
     # ---- Configuration ----
     # Profil rapide : ce script garde ses quatre valeurs d'origine,
     # différentes de celles de config.py.
     config = {
         **base_config,
-        "phase1_epochs": 10,         # Suffisant pour converger sur features
-        "phase2_epochs": 3,          # Court fine-tuning
+        "phase1_epochs": 10,  # Suffisant pour converger sur features
+        "phase2_epochs": 3,  # Court fine-tuning
         "output_dir": "checkpoints_multitask_fast",
-        "data_fraction": 0.1,       # ← 0.5 = 33K images, 0.25 = 16K, etc.
+        "data_fraction": 0.1,  # ← 0.5 = 33K images, 0.25 = 16K, etc.
     }
 
     print("Config:")
@@ -1429,18 +1569,26 @@ if __name__ == "__main__":
         print("✓ RadDino chargé")
     except Exception as e:
         print(f"⚠ RadDino error: {e}, utilisation mock")
+
         class MockRadDino(nn.Module):
             def forward(self, x):
                 B = x.size(0)
-                return torch.randn(B, 768, device=x.device), torch.randn(B, 768, 37, 37, device=x.device)
+                return torch.randn(B, 768, device=x.device), torch.randn(
+                    B, 768, 37, 37, device=x.device
+                )
+
         encoder = MockRadDino()
         embed_dim, num_patches = 768, 37 * 37
 
     model = ChestXRayMultiTask(
-        encoder=encoder, embed_dim=embed_dim, num_patches=num_patches,
-        output_size=config["image_size"], shared_hidden=512,
+        encoder=encoder,
+        embed_dim=embed_dim,
+        num_patches=num_patches,
+        output_size=config["image_size"],
+        shared_hidden=512,
         classification_hidden=[256, 128],
-        localization_channels=[512, 256, 128, 64], dropout=0.3,
+        localization_channels=[512, 256, 128, 64],
+        dropout=0.3,
     ).to(device)
     model.freeze_encoder()
 
@@ -1450,7 +1598,8 @@ if __name__ == "__main__":
 
     # ---- Loss & Heatmap ----
     criterion = MultiTaskLoss(
-        lambda_cls=config["lambda_cls"], lambda_loc=config["lambda_loc"],
+        lambda_cls=config["lambda_cls"],
+        lambda_loc=config["lambda_loc"],
         lambda_smooth=config["lambda_smooth"],
     )
     heatmap_gen = GaussianHeatmapGenerator(image_size=config["image_size"], sigma=10.0)
@@ -1458,24 +1607,32 @@ if __name__ == "__main__":
     # ================================================================
     # PHASE 1 : Extraction features + entraînement heads
     # ================================================================
-    print("="*70)
+    print("=" * 70)
     print("EXTRACTION DES FEATURES (une seule fois)")
-    print("="*70 + "\n")
+    print("=" * 70 + "\n")
 
     os.makedirs(config["cache_dir"], exist_ok=True)
-    frac_tag = f"_frac{config['data_fraction']:.2f}" if config["data_fraction"] < 1.0 else ""
+    frac_tag = (
+        f"_frac{config['data_fraction']:.2f}" if config["data_fraction"] < 1.0 else ""
+    )
     cache_subdir = os.path.join(config["cache_dir"], f"features{frac_tag}")
     os.makedirs(cache_subdir, exist_ok=True)
 
     print("  Train set:")
     extract_and_cache_features(
-        encoder=model.encoder, dataloader=train_loader, device=device,
-        cache_dir=cache_subdir, split_name="train",
+        encoder=model.encoder,
+        dataloader=train_loader,
+        device=device,
+        cache_dir=cache_subdir,
+        split_name="train",
     )
     print("  Val set:")
     extract_and_cache_features(
-        encoder=model.encoder, dataloader=val_loader, device=device,
-        cache_dir=cache_subdir, split_name="val",
+        encoder=model.encoder,
+        dataloader=val_loader,
+        device=device,
+        cache_dir=cache_subdir,
+        split_name="val",
     )
 
     # Libérer VRAM de l'extraction
@@ -1488,21 +1645,32 @@ if __name__ == "__main__":
 
     feat_batch_size = config["batch_size"] * 4  # 384
     train_feat_loader = DataLoader(
-        train_feat_ds, batch_size=feat_batch_size, shuffle=True,
-        num_workers=4, pin_memory=True, collate_fn=cached_collate_fn,
+        train_feat_ds,
+        batch_size=feat_batch_size,
+        shuffle=True,
+        num_workers=4,
+        pin_memory=True,
+        collate_fn=cached_collate_fn,
     )
     val_feat_loader = DataLoader(
-        val_feat_ds, batch_size=feat_batch_size, shuffle=False,
-        num_workers=4, pin_memory=True, collate_fn=cached_collate_fn,
+        val_feat_ds,
+        batch_size=feat_batch_size,
+        shuffle=False,
+        num_workers=4,
+        pin_memory=True,
+        collate_fn=cached_collate_fn,
     )
 
     # Optimizer Phase 1
-    optimizer_p1 = torch.optim.AdamW([
-        {'params': model.shared_cls_proj.parameters(), 'lr': config["lr_head"]},
-        {'params': model.shared_patch_proj.parameters(), 'lr': config["lr_head"]},
-        {'params': model.classification_head.parameters(), 'lr': config["lr_head"]},
-        {'params': model.localization_head.parameters(), 'lr': config["lr_head"]},
-    ], weight_decay=0.01)
+    optimizer_p1 = torch.optim.AdamW(
+        [
+            {"params": model.shared_cls_proj.parameters(), "lr": config["lr_head"]},
+            {"params": model.shared_patch_proj.parameters(), "lr": config["lr_head"]},
+            {"params": model.classification_head.parameters(), "lr": config["lr_head"]},
+            {"params": model.localization_head.parameters(), "lr": config["lr_head"]},
+        ],
+        weight_decay=0.01,
+    )
 
     scheduler_p1 = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer_p1, T_max=config["phase1_epochs"], eta_min=1e-6
@@ -1530,14 +1698,31 @@ if __name__ == "__main__":
 
     model.unfreeze_encoder(layers_to_unfreeze=["blocks.10", "blocks.11"])
 
-    optimizer_p2 = torch.optim.AdamW([
-        {'params': model.shared_cls_proj.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.shared_patch_proj.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.classification_head.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.localization_head.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': [p for p in model.encoder.parameters() if p.requires_grad],
-         'lr': config["lr_backbone"]},
-    ], weight_decay=0.01)
+    optimizer_p2 = torch.optim.AdamW(
+        [
+            {
+                "params": model.shared_cls_proj.parameters(),
+                "lr": config["lr_head"] * 0.1,
+            },
+            {
+                "params": model.shared_patch_proj.parameters(),
+                "lr": config["lr_head"] * 0.1,
+            },
+            {
+                "params": model.classification_head.parameters(),
+                "lr": config["lr_head"] * 0.1,
+            },
+            {
+                "params": model.localization_head.parameters(),
+                "lr": config["lr_head"] * 0.1,
+            },
+            {
+                "params": [p for p in model.encoder.parameters() if p.requires_grad],
+                "lr": config["lr_backbone"],
+            },
+        ],
+        weight_decay=0.01,
+    )
 
     scheduler_p2 = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer_p2, T_max=config["phase2_epochs"], eta_min=1e-7
@@ -1555,9 +1740,9 @@ if __name__ == "__main__":
     # ================================================================
     # TEST FINAL
     # ================================================================
-    print(f"\n{'='*70}")
+    print(f"\n{'=' * 70}")
     print("ÉVALUATION FINALE")
-    print(f"{'='*70}\n")
+    print(f"{'=' * 70}\n")
 
     test_metrics = trainer._validate_e2e(test_loader)
     print(f"  Test Loss:     {test_metrics['val_loss']:.4f}")
@@ -1572,7 +1757,7 @@ if __name__ == "__main__":
         "best_val_loss": trainer.best_val_loss,
         "best_epoch": trainer.best_epoch,
     }
-    with open(os.path.join(config["output_dir"], "final_results.json"), 'w') as f:
+    with open(os.path.join(config["output_dir"], "final_results.json"), "w") as f:
         json.dump(results, f, indent=2)
 
     print(f"\n✓ Terminé! Best val_loss={trainer.best_val_loss:.4f}")

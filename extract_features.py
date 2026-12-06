@@ -47,8 +47,8 @@ from FastV2 import (
     LIDC_DIR,
     LOCALIZATION_CSV,
     _load_png,
-    _resize_tensor_image, 
-    _extract_coords_from_row
+    _resize_tensor_image,
+    _extract_coords_from_row,
 )
 
 
@@ -56,9 +56,10 @@ from FastV2 import (
 # UTILITAIRES MEMMAP
 # ============================================================================
 
+
 def _create_memmap(path: str, dtype: str, shape: tuple) -> np.memmap:
     """Crée un fichier memmap en écriture."""
-    return np.memmap(path, dtype=dtype, mode='w+', shape=shape)
+    return np.memmap(path, dtype=dtype, mode="w+", shape=shape)
 
 
 def _save_meta(cache_dir: str, split_name: str, meta: dict) -> None:
@@ -71,6 +72,7 @@ def _save_meta(cache_dir: str, split_name: str, meta: dict) -> None:
 # ============================================================================
 # EXTRACTION NIH  (cls_token uniquement — pas de localisation sur NIH)
 # ============================================================================
+
 
 def extract_nih_features(
     encoder,
@@ -86,14 +88,14 @@ def extract_nih_features(
 
     Taille : 50k × 768 × 2 bytes ≈ 77 MB pour train.
     """
-    N     = len(dataloader.dataset)
+    N = len(dataloader.dataset)
     D_cls = 768
 
-    cls_path    = os.path.join(cache_dir, f"{split_name}_cls.bin")
+    cls_path = os.path.join(cache_dir, f"{split_name}_cls.bin")
     labels_path = os.path.join(cache_dir, f"{split_name}_labels.bin")
 
-    cls_mm    = _create_memmap(cls_path,    'float16', (N, D_cls))
-    labels_mm = _create_memmap(labels_path, 'float32', (N,))
+    cls_mm = _create_memmap(cls_path, "float16", (N, D_cls))
+    labels_mm = _create_memmap(labels_path, "float32", (N,))
 
     idx = 0
     encoder.eval()
@@ -109,18 +111,17 @@ def extract_nih_features(
 
             images = images.to(device, non_blocking=True)
 
-            with torch.amp.autocast(device_type=device.type,
-                                    enabled=(device.type == 'cuda')):
-                cls_tok, _ = encoder(images)   # on ignore spatial
+            with torch.amp.autocast(
+                device_type=device.type, enabled=(device.type == "cuda")
+            ):
+                cls_tok, _ = encoder(images)  # on ignore spatial
 
             B = cls_tok.shape[0]
-            cls_mm[idx:idx+B] = (
-                cls_tok.float().cpu().numpy().astype('float16')
-            )
-            labels_mm[idx:idx+B] = (
-                labels.numpy().astype('float32')
+            cls_mm[idx : idx + B] = cls_tok.float().cpu().numpy().astype("float16")
+            labels_mm[idx : idx + B] = (
+                labels.numpy().astype("float32")
                 if isinstance(labels, torch.Tensor)
-                else np.array(labels, dtype='float32')
+                else np.array(labels, dtype="float32")
             )
             idx += B
 
@@ -130,12 +131,12 @@ def extract_nih_features(
     del cls_mm, labels_mm
 
     meta = {
-        "N":      idx,
-        "D_cls":  D_cls,
+        "N": idx,
+        "D_cls": D_cls,
         "source": "NIH",
-        "split":  split_name,
-        "has_spatial":  False,
-        "has_heatmap":  False,
+        "split": split_name,
+        "has_spatial": False,
+        "has_heatmap": False,
     }
     _save_meta(cache_dir, split_name, meta)
     print(f"  ✓ NIH {split_name} : {idx} samples sauvegardés")
@@ -145,13 +146,14 @@ def extract_nih_features(
 # EXTRACTION LIDC  (cls_token + spatial + heatmap GT + coords)
 # ============================================================================
 
+
 def extract_lidc_features(
     encoder,
     device: torch.device,
     cache_dir: str,
     lidc_dir: str,
     localization_csv: str,
-    image_size: int  = 224,
+    image_size: int = 224,
     repeat_factor: int = 15,
     val_fraction: float = 0.2,
     seed: int = 42,
@@ -166,13 +168,13 @@ def extract_lidc_features(
       spatial : 3900 × 1369    × 768 × 2 ≈ 8.2 GB
       heatmap : 3900 × 14 × 14 × 2 bytes ≈   2 MB
     """
-    D_cls   = 768
-    N_patch = 37 * 37   # = 1369  (ViT-B/14 sur image 518px → projeté 37×37)
+    D_cls = 768
+    N_patch = 37 * 37  # = 1369  (ViT-B/14 sur image 518px → projeté 37×37)
     D_patch = 768
-    H_hm    = image_size // 16   # taille heatmap GT (14 pour 224px)
-    W_hm    = image_size // 16
+    H_hm = image_size // 16  # taille heatmap GT (14 pour 224px)
+    W_hm = image_size // 16
 
-    augmentor   = Augmentor(image_size=image_size)
+    augmentor = Augmentor(image_size=image_size)
     heatmap_gen = GaussianHeatmapGenerator(image_size=image_size)
 
     # ── Lecture CSV et split par patient ────────────────────────────────
@@ -194,46 +196,46 @@ def extract_lidc_features(
     patients = patients[perm]
 
     n_val = max(1, int(len(patients) * val_fraction))
-    val_patients   = set(patients[:n_val])
+    val_patients = set(patients[:n_val])
     train_patients = set(patients[n_val:])
 
-    print(f"  Split LIDC : {len(train_patients)} patients train, "
-          f"{len(val_patients)} patients val")
+    print(
+        f"  Split LIDC : {len(train_patients)} patients train, "
+        f"{len(val_patients)} patients val"
+    )
 
     splits_def = {
         "train": (train_patients, repeat_factor),
-        "val":   (val_patients,   1),            # pas d'augmentation en val
+        "val": (val_patients, 1),  # pas d'augmentation en val
     }
 
     for split_name, (patient_set, reps) in splits_def.items():
-
         split_df = df[df[id_col].isin(patient_set)].reset_index(drop=True)
         n_images = len(split_df)
-        N_total  = n_images * reps
+        N_total = n_images * reps
 
         print(f"\n  LIDC {split_name} : {n_images} images × {reps} = {N_total} samples")
 
         # ── Créer les memmaps ────────────────────────────────────────────
         prefix = os.path.join(cache_dir, f"lidc_{split_name}")
 
-        cls_mm = _create_memmap(f"{prefix}_cls.bin",
-                                'float16', (N_total, D_cls))
-        spa_mm = _create_memmap(f"{prefix}_spatial.bin",
-                                'float16', (N_total, N_patch, D_patch))
-        hm_mm  = _create_memmap(f"{prefix}_heatmaps.bin",
-                                'float16', (N_total, H_hm, W_hm))
-        lab_mm = _create_memmap(f"{prefix}_labels.bin",
-                                'float32', (N_total,))
+        cls_mm = _create_memmap(f"{prefix}_cls.bin", "float16", (N_total, D_cls))
+        spa_mm = _create_memmap(
+            f"{prefix}_spatial.bin", "float16", (N_total, N_patch, D_patch)
+        )
+        hm_mm = _create_memmap(
+            f"{prefix}_heatmaps.bin", "float16", (N_total, H_hm, W_hm)
+        )
+        lab_mm = _create_memmap(f"{prefix}_labels.bin", "float32", (N_total,))
 
-        coords_list = []   # sauvegardé en JSON (léger)
+        coords_list = []  # sauvegardé en JSON (léger)
         idx = 0
 
         encoder.eval()
 
-        for row_idx, row in tqdm(split_df.iterrows(),
-                                  total=n_images,
-                                  desc=f"  LIDC {split_name}"):
-
+        for row_idx, row in tqdm(
+            split_df.iterrows(), total=n_images, desc=f"  LIDC {split_name}"
+        ):
             # ── Charger image ────────────────────────────────────────────
             filename = (
                 row.get("filename")
@@ -247,25 +249,24 @@ def extract_lidc_features(
                 print(f"  ⚠ Fichier manquant : {img_path}")
                 continue
 
-            image  = _load_png(img_path)      # Tensor (1, H, W)
-            image = _resize_tensor_image(image, image_size)  # redimensionner à image_size
-            coords = _extract_coords_from_row(row)        # [(x,y), ...]
-            label  = 1.0 if len(coords) > 0 else 0.0
+            image = _load_png(img_path)  # Tensor (1, H, W)
+            image = _resize_tensor_image(
+                image, image_size
+            )  # redimensionner à image_size
+            coords = _extract_coords_from_row(row)  # [(x,y), ...]
+            label = 1.0 if len(coords) > 0 else 0.0
 
             # ── Boucle augmentation ──────────────────────────────────────
             for rep in range(reps):
-
                 if split_name == "train" and rep > 0:
                     # Augmentation aléatoire (différente à chaque rep)
-                    aug_img, aug_coords = augmentor(
-                        image.clone(), [c for c in coords]
-                    )
+                    aug_img, aug_coords = augmentor(image.clone(), [c for c in coords])
                     aug_label = 1.0 if len(aug_coords) > 0 else 0.0
                 else:
                     # Rep 0 (ou val) : image originale sans augmentation
-                    aug_img    = image
+                    aug_img = image
                     aug_coords = coords
-                    aug_label  = label
+                    aug_label = label
 
                 # ── Heatmap GT ──────────────────────────────────────────
                 heatmap = heatmap_gen.generate(aug_coords, device)
@@ -276,8 +277,7 @@ def extract_lidc_features(
 
                 with torch.no_grad():
                     with torch.amp.autocast(
-                        device_type=device.type,
-                        enabled=(device.type == 'cuda')
+                        device_type=device.type, enabled=(device.type == "cuda")
                     ):
                         cls_tok, spatial = encoder(inp)
 
@@ -291,13 +291,10 @@ def extract_lidc_features(
                 if actual_n != N_patch:
                     # Cas rare si l'encodeur retourne une grille différente
                     # On redimensionne en interpolation bilinéaire
-                    side = int(actual_n ** 0.5)
-                    spatial_4d = spatial.transpose(1, 2).reshape(
-                        1, D_patch, side, side
-                    )
+                    side = int(actual_n**0.5)
+                    spatial_4d = spatial.transpose(1, 2).reshape(1, D_patch, side, side)
                     spatial_4d = torch.nn.functional.interpolate(
-                        spatial_4d, size=(37, 37), mode='bilinear',
-                        align_corners=False
+                        spatial_4d, size=(37, 37), mode="bilinear", align_corners=False
                     )
                     spatial = spatial_4d.flatten(2).transpose(1, 2)
 
@@ -305,37 +302,38 @@ def extract_lidc_features(
                 hm_np = heatmap[0].float().cpu().numpy()
                 if hm_np.shape != (H_hm, W_hm):
                     import cv2
+
                     hm_np = cv2.resize(hm_np, (W_hm, H_hm))
 
                 # ── Écriture memmap ──────────────────────────────────────
-                cls_mm[idx] = (
-                    cls_tok[0].float().cpu().numpy().astype('float16')
-                )
-                spa_mm[idx] = (
-                    spatial[0].float().cpu().numpy().astype('float16')
-                )
-                hm_mm[idx]  = hm_np.astype('float16')
+                cls_mm[idx] = cls_tok[0].float().cpu().numpy().astype("float16")
+                spa_mm[idx] = spatial[0].float().cpu().numpy().astype("float16")
+                hm_mm[idx] = hm_np.astype("float16")
                 lab_mm[idx] = aug_label
                 coords_list.append(aug_coords)
                 idx += 1
 
         # ── Flush → disque ───────────────────────────────────────────────
-        cls_mm.flush();  del cls_mm
-        spa_mm.flush();  del spa_mm
-        hm_mm.flush();   del hm_mm
-        lab_mm.flush();  del lab_mm
+        cls_mm.flush()
+        del cls_mm
+        spa_mm.flush()
+        del spa_mm
+        hm_mm.flush()
+        del hm_mm
+        lab_mm.flush()
+        del lab_mm
         gc.collect()
 
         # ── Métadonnées ──────────────────────────────────────────────────
         meta = {
-            "N":          idx,
-            "D_cls":      D_cls,
-            "N_patches":  N_patch,
-            "D_patch":    D_patch,
-            "H_heatmap":  H_hm,
-            "W_heatmap":  W_hm,
-            "source":     "LIDC",
-            "split":      split_name,
+            "N": idx,
+            "D_cls": D_cls,
+            "N_patches": N_patch,
+            "D_patch": D_patch,
+            "H_heatmap": H_hm,
+            "W_heatmap": W_hm,
+            "source": "LIDC",
+            "split": split_name,
             "has_spatial": True,
             "has_heatmap": True,
             "repeat_factor": reps,
@@ -353,8 +351,7 @@ def extract_lidc_features(
 # ============================================================================
 
 if __name__ == "__main__":
-
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device : {device}")
 
     # ── Configuration (config.py) ───────────────────────────────────────
@@ -367,12 +364,14 @@ if __name__ == "__main__":
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
-    print(f"Encoder RadDino chargé ({sum(p.numel() for p in encoder.parameters())/1e6:.1f}M params)")
+    print(
+        f"Encoder RadDino chargé ({sum(p.numel() for p in encoder.parameters()) / 1e6:.1f}M params)"
+    )
 
     # ── NIH ─────────────────────────────────────────────────────────────
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("EXTRACTION NIH")
-    print("="*60)
+    print("=" * 60)
 
     train_loader, val_loader, test_loader = create_optimized_dataloaders(
         batch_size=config["batch_size"],
@@ -383,8 +382,8 @@ if __name__ == "__main__":
 
     for name, loader in [
         ("train", train_loader),
-        ("val",   val_loader),
-        ("test",  test_loader),
+        ("val", val_loader),
+        ("test", test_loader),
     ]:
         extract_nih_features(
             encoder=encoder,
@@ -399,9 +398,9 @@ if __name__ == "__main__":
     gc.collect()
 
     # ── LIDC ─────────────────────────────────────────────────────────────
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("EXTRACTION LIDC (avec augmentation × repeat_factor)")
-    print("="*60)
+    print("=" * 60)
 
     extract_lidc_features(
         encoder=encoder,
@@ -420,9 +419,9 @@ if __name__ == "__main__":
     torch.cuda.empty_cache()
     gc.collect()
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("✓ Extraction terminée.")
     print(f"  Cache → {cache_dir}")
     print("  Lance feature_extraction.py une seule fois,")
     print("  puis train.py à chaque entraînement.")
-    print("="*60)
+    print("=" * 60)
