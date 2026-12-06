@@ -7,14 +7,17 @@ Compatible avec le pipeline :
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 import numpy as np
 from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    roc_auc_score, confusion_matrix,
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    confusion_matrix,
 )
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple
 import os
 import json
 import argparse
@@ -25,7 +28,6 @@ from FastV2 import (
     GaussianHeatmapGenerator,
     CachedFeatureDataset,
     cached_collate_fn,
-    MultiTaskLoss,
 )
 
 from rad_dino import RadDino
@@ -34,6 +36,7 @@ from rad_dino import RadDino
 # MÉTRIQUES DE LOCALISATION
 # ============================================================================
 
+
 def compute_iou_heatmap(
     pred_heatmap: np.ndarray,
     gt_heatmap: np.ndarray,
@@ -41,10 +44,10 @@ def compute_iou_heatmap(
 ) -> float:
     """IoU binaire entre heatmap prédite et GT après seuillage."""
     pred_bin = (pred_heatmap > threshold).astype(np.float32)
-    gt_bin   = (gt_heatmap   > threshold).astype(np.float32)
+    gt_bin = (gt_heatmap > threshold).astype(np.float32)
 
     intersection = (pred_bin * gt_bin).sum()
-    union        = np.clip(pred_bin + gt_bin, 0, 1).sum()
+    union = np.clip(pred_bin + gt_bin, 0, 1).sum()
 
     return float(intersection / union) if union > 0 else 0.0
 
@@ -65,16 +68,15 @@ def compute_localization_error(
     pred_yn = pred_y / H
 
     min_dist = min(
-        np.sqrt((pred_xn - gx) ** 2 + (pred_yn - gy) ** 2)
-        for gx, gy in gt_coords
+        np.sqrt((pred_xn - gx) ** 2 + (pred_yn - gy) ** 2) for gx, gy in gt_coords
     )
-    return float(min_dist)   # normalisé [0,1]
+    return float(min_dist)  # normalisé [0,1]
 
 
 def compute_froc(
-    pred_heatmaps: np.ndarray,     # (N, H, W)
-    gt_heatmaps:   np.ndarray,     # (N, H, W)
-    thresholds:    np.ndarray = np.linspace(0.1, 0.9, 9),
+    pred_heatmaps: np.ndarray,  # (N, H, W)
+    gt_heatmaps: np.ndarray,  # (N, H, W)
+    thresholds: np.ndarray = np.linspace(0.1, 0.9, 9),
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     FROC simplifié : sensitivity vs faux-positifs/image.
@@ -84,14 +86,14 @@ def compute_froc(
 
     for thr in thresholds:
         pred_bin = (pred_heatmaps > thr).astype(np.float32)
-        gt_bin   = (gt_heatmaps   > thr).astype(np.float32)
+        gt_bin = (gt_heatmaps > thr).astype(np.float32)
 
         tp = ((pred_bin * gt_bin).sum(axis=(1, 2)) > 0).sum()
         fp = ((pred_bin * (1 - gt_bin)).sum(axis=(1, 2)) > 0).sum()
         n_pos = (gt_bin.sum(axis=(1, 2)) > 0).sum()
 
         sensitivity = tp / n_pos if n_pos > 0 else 0.0
-        fp_per_img  = fp / len(pred_heatmaps)
+        fp_per_img = fp / len(pred_heatmaps)
 
         fps_list.append(fp_per_img)
         sens_list.append(sensitivity)
@@ -103,10 +105,11 @@ def compute_froc(
 # ÉVALUATEUR PRINCIPAL
 # ============================================================================
 
+
 class ModelEvaluator:
     """
     Évaluateur complet compatible avec le pipeline augmenté.
-    
+
     Gère deux sources :
       - NIH  : CachedFeatureDataset  → forward_from_features
       - LIDC : AugmentedLIDCDataset  → extraction live + forward_from_features
@@ -120,9 +123,9 @@ class ModelEvaluator:
         heatmap_generator: GaussianHeatmapGenerator,
         heatmap_output_size: int = 224,
     ):
-        self.model     = model.to(device)
-        self.encoder   = encoder.to(device)
-        self.device    = device
+        self.model = model.to(device)
+        self.encoder = encoder.to(device)
+        self.device = device
         self.heatmap_gen = heatmap_generator
         self.heatmap_size = heatmap_output_size
 
@@ -142,9 +145,9 @@ class ModelEvaluator:
 
         if isinstance(outputs, tuple):
             cls_tokens, patch_tokens = outputs[0], outputs[1]
-        elif hasattr(outputs, 'last_hidden_state'):
-            hidden       = outputs.last_hidden_state
-            cls_tokens   = hidden[:, 0, :]
+        elif hasattr(outputs, "last_hidden_state"):
+            hidden = outputs.last_hidden_state
+            cls_tokens = hidden[:, 0, :]
             patch_tokens = hidden[:, 1:, :]
         else:
             raise ValueError(f"Format RadDino inconnu : {type(outputs)}")
@@ -154,20 +157,18 @@ class ModelEvaluator:
     # ------------------------------------------------------------------
     # Génération heatmaps GT depuis coords
     # ------------------------------------------------------------------
-    def _make_gt_heatmaps(
-        self, coords_batch: List[List[Tuple]]
-    ) -> torch.Tensor:
+    def _make_gt_heatmaps(self, coords_batch: List[List[Tuple]]) -> torch.Tensor:
         B = len(coords_batch)
         heatmaps = torch.zeros(B, 1, self.heatmap_size, self.heatmap_size)
 
         for i, coords in enumerate(coords_batch):
-            for (cx, cy) in coords:
+            for cx, cy in coords:
                 if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
                     continue
-                hm = self.heatmap_gen.generate([(cx, cy)], size=self.heatmap_size)
+                hm = self.heatmap_gen.generate([(cx, cy)], self.device)
                 heatmaps[i] = torch.max(heatmaps[i], hm)
 
-        return heatmaps   # (B, 1, H, W)
+        return heatmaps  # (B, 1, H, W)
 
     # ------------------------------------------------------------------
     # Évaluation NIH (features pré-cachées)
@@ -206,28 +207,27 @@ class ModelEvaluator:
         }
         """
         all_probs, all_preds, all_labels = [], [], []
-        all_pred_hm, all_gt_hm           = [], []
-        loc_errors, loc_ious             = [], []
+        all_pred_hm, all_gt_hm = [], []
+        loc_errors, loc_ious = [], []
 
         for batch in tqdm(loader, desc=source.upper()):
-
             # ----------------------------------------------------------------
             # Extraction features — plus d'encoder, tout vient du cache
             # ----------------------------------------------------------------
-            cls_tok     = batch["cls_token"].to(self.device)          # (B, 768)
-            labels      = batch["label"].to(self.device)              # (B,)
-            has_spatial = batch["has_spatial"]                        # bool
-            coords      = batch["coords"]                             # list[list]
+            cls_tok = batch["cls_token"].to(self.device)  # (B, 768)
+            labels = batch["label"].to(self.device)  # (B,)
+            has_spatial = batch["has_spatial"]  # bool
+            coords = batch["coords"]  # list[list]
 
             if has_spatial:
-                pat_tok = batch["spatial"].to(self.device)            # (B, 1369, 768)
-                gt_hm   = batch["heatmap"].to(self.device)            # (B, 14, 14)
-                gt_hm   = gt_hm.unsqueeze(1)                          # (B, 1, 14, 14)
+                pat_tok = batch["spatial"].to(self.device)  # (B, 1369, 768)
+                gt_hm = batch["heatmap"].to(self.device)  # (B, 14, 14)
+                gt_hm = gt_hm.unsqueeze(1)  # (B, 1, 14, 14)
             else:
                 pat_tok = None
                 # NIH : pas de heatmap GT → tenseur vide pour uniformiser
-                B       = cls_tok.shape[0]
-                gt_hm   = torch.zeros(B, 1, 14, 14, device=self.device)
+                B = cls_tok.shape[0]
+                gt_hm = torch.zeros(B, 1, 14, 14, device=self.device)
 
             # ----------------------------------------------------------------
             # Forward (features pré-cachées → plus d'autocast obligatoire
@@ -243,10 +243,10 @@ class ModelEvaluator:
 
             # pred_hm peut être None quand pat_tok=None (NIH)
             if pred_hm is None:
-                B       = cls_tok.shape[0]
+                B = cls_tok.shape[0]
                 pred_hm = torch.zeros(B, 1, 14, 14, device=self.device)
 
-            probs = torch.sigmoid(logits)       # (B, 1)
+            probs = torch.sigmoid(logits)  # (B, 1)
             preds = (probs > 0.5).float()
 
             # ----------------------------------------------------------------
@@ -259,8 +259,8 @@ class ModelEvaluator:
             # ----------------------------------------------------------------
             # Collecte heatmaps
             # ----------------------------------------------------------------
-            all_pred_hm.append(pred_hm.squeeze(1).cpu().numpy())     # (B, 14, 14)
-            all_gt_hm.append(gt_hm.squeeze(1).cpu().numpy())         # (B, 14, 14)
+            all_pred_hm.append(pred_hm.squeeze(1).cpu().numpy())  # (B, 14, 14)
+            all_gt_hm.append(gt_hm.squeeze(1).cpu().numpy())  # (B, 14, 14)
 
             # ----------------------------------------------------------------
             # Métriques localisation — seulement sur LIDC (has_spatial=True)
@@ -273,15 +273,15 @@ class ModelEvaluator:
                     # Erreur distance uniquement si positif prédit
                     if preds[i].item() > 0.5:
                         err = compute_localization_error(
-                            pred_hm[i],     # (1, 14, 14) tensor
+                            pred_hm[i],  # (1, 14, 14) tensor
                             c,
                         )
                         loc_errors.append(err)
 
                     # IoU sur tous les positifs GT
                     iou = compute_iou_heatmap(
-                        pred_hm[i].squeeze().cpu().numpy(),   # (14, 14)
-                        gt_hm[i].squeeze().cpu().numpy(),     # (14, 14)
+                        pred_hm[i].squeeze().cpu().numpy(),  # (14, 14)
+                        gt_hm[i].squeeze().cpu().numpy(),  # (14, 14)
                         threshold=0.3,
                     )
                     loc_ious.append(iou)
@@ -289,20 +289,19 @@ class ModelEvaluator:
         # ----------------------------------------------------------------
         # Agrégation
         # ----------------------------------------------------------------
-        all_pred_hm = np.concatenate(all_pred_hm, axis=0)    # (N, 14, 14)
-        all_gt_hm   = np.concatenate(all_gt_hm,   axis=0)
+        all_pred_hm = np.concatenate(all_pred_hm, axis=0)  # (N, 14, 14)
+        all_gt_hm = np.concatenate(all_gt_hm, axis=0)
 
         return self._compute_metrics(
-            probs         = np.array(all_probs),
-            preds         = np.array(all_preds),
-            labels        = np.array(all_labels),
-            pred_heatmaps = all_pred_hm,
-            gt_heatmaps   = all_gt_hm,
-            loc_errors    = loc_errors,
-            loc_ious      = loc_ious,
-            source        = source,
+            probs=np.array(all_probs),
+            preds=np.array(all_preds),
+            labels=np.array(all_labels),
+            pred_heatmaps=all_pred_hm,
+            gt_heatmaps=all_gt_hm,
+            loc_errors=loc_errors,
+            loc_ious=loc_ious,
+            source=source,
         )
-
 
     # ------------------------------------------------------------------
     # Calcul métriques
@@ -322,10 +321,10 @@ class ModelEvaluator:
         m = {"source": source, "n_samples": len(labels)}
 
         # ---- Classification ----
-        m["accuracy"]    = float(accuracy_score(labels, preds))
-        m["precision"]   = float(precision_score(labels, preds, zero_division=0))
-        m["recall"]      = float(recall_score(labels, preds, zero_division=0))
-        m["f1"]          = float(f1_score(labels, preds, zero_division=0))
+        m["accuracy"] = float(accuracy_score(labels, preds))
+        m["precision"] = float(precision_score(labels, preds, zero_division=0))
+        m["recall"] = float(recall_score(labels, preds, zero_division=0))
+        m["f1"] = float(f1_score(labels, preds, zero_division=0))
         m["sensitivity"] = m["recall"]
 
         try:
@@ -347,26 +346,26 @@ class ModelEvaluator:
         # ---- Localisation : erreur distance ----
         if loc_errors:
             arr = np.array(loc_errors)
-            m["loc_mean_error"]   = float(arr.mean())
+            m["loc_mean_error"] = float(arr.mean())
             m["loc_median_error"] = float(np.median(arr))
-            m["loc_std_error"]    = float(arr.std())
-            m["loc_n_samples"]    = len(arr)
+            m["loc_std_error"] = float(arr.std())
+            m["loc_n_samples"] = len(arr)
 
             # Accuracy par seuil (en fraction de l'image, [0,1])
             for thr in [0.02, 0.05, 0.10, 0.15, 0.20]:
                 pct = float((arr < thr).mean() * 100)
-                m[f"loc_acc_{int(thr*100)}pct"] = pct
+                m[f"loc_acc_{int(thr * 100)}pct"] = pct
 
         # ---- Localisation : IoU ----
         if loc_ious:
             arr_iou = np.array(loc_ious)
-            m["loc_mean_iou"]   = float(arr_iou.mean())
+            m["loc_mean_iou"] = float(arr_iou.mean())
             m["loc_median_iou"] = float(np.median(arr_iou))
 
         # ---- FROC ----
         fps, sens = compute_froc(pred_heatmaps, gt_heatmaps)
         m["froc_fp_per_image"] = fps.tolist()
-        m["froc_sensitivity"]  = sens.tolist()
+        m["froc_sensitivity"] = sens.tolist()
 
         # Sensitivity @ 1 FP/image
         idx_1fp = np.argmin(np.abs(fps - 1.0))
@@ -379,83 +378,119 @@ class ModelEvaluator:
     # ------------------------------------------------------------------
     def print_metrics(self, metrics: Dict, title: str = ""):
         src = metrics.get("source", "").upper()
-        n   = metrics.get("n_samples", "?")
+        n = metrics.get("n_samples", "?")
 
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print(f"  {title or src} — {n} samples")
-        print(f"{'='*70}")
+        print(f"{'=' * 70}")
 
         # Classification
         print("\n📊 CLASSIFICATION")
-        print(f"  Accuracy    : {metrics.get('accuracy',    0):.4f}")
-        print(f"  Precision   : {metrics.get('precision',   0):.4f}")
-        print(f"  Recall      : {metrics.get('recall',      0):.4f}")
-        print(f"  F1-Score    : {metrics.get('f1',          0):.4f}")
-        print(f"  AUC-ROC     : {metrics.get('auc_roc',     0):.4f}")
+        print(f"  Accuracy    : {metrics.get('accuracy', 0):.4f}")
+        print(f"  Precision   : {metrics.get('precision', 0):.4f}")
+        print(f"  Recall      : {metrics.get('recall', 0):.4f}")
+        print(f"  F1-Score    : {metrics.get('f1', 0):.4f}")
+        print(f"  AUC-ROC     : {metrics.get('auc_roc', 0):.4f}")
         print(f"  Sensitivity : {metrics.get('sensitivity', 0):.4f}")
         print(f"  Specificity : {metrics.get('specificity', 0):.4f}")
 
         if "tp" in metrics:
-            print(f"\n  Confusion Matrix:")
+            print("\n  Confusion Matrix:")
             print(f"    TN={metrics['tn']}  FP={metrics['fp']}")
             print(f"    FN={metrics['fn']}  TP={metrics['tp']}")
 
         # Localisation
         if "loc_mean_error" in metrics:
-            print(f"\n📍 LOCALISATION (erreur distance normalisée [0,1])")
+            print("\n📍 LOCALISATION (erreur distance normalisée [0,1])")
             print(f"  Mean   : {metrics['loc_mean_error']:.4f}")
             print(f"  Median : {metrics['loc_median_error']:.4f}")
             print(f"  Std    : {metrics['loc_std_error']:.4f}")
             print(f"  N      : {metrics['loc_n_samples']}")
 
-            print(f"\n  Accuracy par seuil :")
+            print("\n  Accuracy par seuil :")
             for thr in [2, 5, 10, 15, 20]:
                 key = f"loc_acc_{thr}pct"
                 if key in metrics:
                     print(f"    < {thr:2d}% image : {metrics[key]:.2f}%")
 
         if "loc_mean_iou" in metrics:
-            print(f"\n  IoU heatmap :")
+            print("\n  IoU heatmap :")
             print(f"    Mean   : {metrics['loc_mean_iou']:.4f}")
             print(f"    Median : {metrics['loc_median_iou']:.4f}")
 
         if "froc_sens_at_1fp" in metrics:
-            print(f"\n📈 FROC — Sensitivity @ 1 FP/image : "
-                  f"{metrics['froc_sens_at_1fp']:.4f}")
+            print(
+                f"\n📈 FROC — Sensitivity @ 1 FP/image : "
+                f"{metrics['froc_sens_at_1fp']:.4f}"
+            )
 
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
 
 # ============================================================================
 # CHARGEMENT MODÈLE
 # ============================================================================
 
+
 def load_model(checkpoint_path: str, device: torch.device):
-    """Charge uniquement le modèle (heads). Encoder pas nécessaire."""
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    model = ChestXRayMultiTask(...)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.to(device)
-    model.eval()
-    return model
+    """Charge le modèle complet (encoder + heads) depuis un checkpoint."""
+
+    encoder = RadDino()
+    for p in encoder.parameters():
+        p.requires_grad = False
+    encoder.eval()
+
+    model = ChestXRayMultiTask(
+        encoder=encoder,
+        embed_dim=768,
+        num_patches=37 * 37,
+        output_size=224,
+    )
+
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    state = ckpt.get("model_state_dict", ckpt)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+
+    if missing:
+        print(f"  ⚠ Clés manquantes  : {missing[:3]}")
+    if unexpected:
+        print(f"  ⚠ Clés inattendues : {unexpected[:3]}")
+    if not missing and not unexpected:
+        print("  ✓ Poids chargés parfaitement")
+
+    model.to(device).eval()
+    encoder.to(device).eval()
+
+    print(f"  ✓ Checkpoint : {os.path.basename(checkpoint_path)}")
+    print(f"  ✓ Epoch      : {ckpt.get('epoch', 'N/A')}")
+    print(f"  ✓ Val loss    : {ckpt.get('best_val_loss', 'N/A')}")
+
+    return model, encoder
 
 
 # ============================================================================
 # MAIN
 # ============================================================================
 
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint",   type=str, required=True)
-    parser.add_argument("--cache_dir",    type=str, default="feature_cache/features")
-    parser.add_argument("--lidc_csv",     type=str, default="../nodulocc_dataset/localization_labels.csv")
-    parser.add_argument("--lidc_dir",     type=str, default="../nodulocc_dataset/lidc_png_16_bit")
-    parser.add_argument("--split",        type=str, default="val", choices=["train", "val", "test"])
-    parser.add_argument("--batch_size",   type=int, default=32)
-    parser.add_argument("--lidc_batch",   type=int, default=8)
-    parser.add_argument("--num_workers",  type=int, default=4)
-    parser.add_argument("--output",       type=str, default="evaluation_results.json")
-    parser.add_argument("--no_lidc",      action="store_true", help="Évaluer uniquement NIH")
+    parser.add_argument("--checkpoint", type=str, required=True)
+    parser.add_argument("--cache_dir", type=str, default="feature_cache/features")
+    parser.add_argument(
+        "--lidc_csv", type=str, default="../nodulocc_dataset/localization_labels.csv"
+    )
+    parser.add_argument(
+        "--lidc_dir", type=str, default="../nodulocc_dataset/lidc_png_16_bit"
+    )
+    parser.add_argument(
+        "--split", type=str, default="val", choices=["train", "val", "test"]
+    )
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--lidc_batch", type=int, default=8)
+    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--output", type=str, default="evaluation_results.json")
+    parser.add_argument("--no_lidc", action="store_true", help="Évaluer uniquement NIH")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -465,7 +500,7 @@ def main():
     model, encoder = load_model(args.checkpoint, device)
 
     heatmap_gen = GaussianHeatmapGenerator(image_size=224, sigma=10.0)
-    evaluator   = ModelEvaluator(model, encoder, device, heatmap_gen)
+    evaluator = ModelEvaluator(model, encoder, device, heatmap_gen)
 
     all_results = {}
 
@@ -485,10 +520,7 @@ def main():
 
     # ---- LIDC (images brutes, sans augmentation) ----
     if not args.no_lidc:
-        lidc_ds = CachedFeatureDataset(
-            cache_dir=args.cache_dir,
-            split="lidc_val"          
-        )
+        lidc_ds = CachedFeatureDataset(cache_dir=args.cache_dir, split="lidc_val")
         lidc_loader = DataLoader(
             lidc_ds,
             batch_size=args.lidc_batch,

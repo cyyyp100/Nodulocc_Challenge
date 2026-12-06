@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# Caches, checkpoints and outputs written by the scripts
+feature_cache/
+checkpoints_*/
+visualizations/
+evaluation_results.json
+*.pt
