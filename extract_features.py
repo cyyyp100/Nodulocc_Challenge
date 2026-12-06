@@ -39,6 +39,7 @@ from tqdm import tqdm
 import pandas as pd
 
 from rad_dino import RadDino
+from config import config
 from FastV2 import (
     create_optimized_dataloaders,
     Augmentor,
@@ -356,19 +357,10 @@ if __name__ == "__main__":
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device : {device}")
 
-    # ── Configuration (tout ici, pas d'import externe) ──────────────────
-    extraction_config = {
-        "batch_size":     8,
-        "num_workers":    2,
-        "image_size":     224,
-        "data_fraction":  1.0,
-        "cache_dir":      "feature_cache/features",
-        "lidc_repeat":    15,
-        "val_fraction":   0.2,
-        "seed":           42,
-    }
+    # ── Configuration (config.py) ───────────────────────────────────────
+    cache_dir = os.path.join(config["cache_dir"], "features")
 
-    os.makedirs(extraction_config["cache_dir"], exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
 
     # ── Encoder (frozen, eval) ───────────────────────────────────────────
     encoder = RadDino().to(device)
@@ -383,10 +375,10 @@ if __name__ == "__main__":
     print("="*60)
 
     train_loader, val_loader, test_loader = create_optimized_dataloaders(
-        batch_size=extraction_config["batch_size"],
-        num_workers=extraction_config["num_workers"],
-        image_size=extraction_config["image_size"],
-        data_fraction=extraction_config["data_fraction"],
+        batch_size=config["batch_size"],
+        num_workers=config["num_workers"],
+        image_size=config["image_size"],
+        data_fraction=config["data_fraction"],
     )
 
     for name, loader in [
@@ -398,7 +390,7 @@ if __name__ == "__main__":
             encoder=encoder,
             dataloader=loader,
             device=device,
-            cache_dir=extraction_config["cache_dir"],
+            cache_dir=cache_dir,
             split_name=name,
         )
 
@@ -414,13 +406,13 @@ if __name__ == "__main__":
     extract_lidc_features(
         encoder=encoder,
         device=device,
-        cache_dir=extraction_config["cache_dir"],
+        cache_dir=cache_dir,
         lidc_dir=LIDC_DIR,
         localization_csv=LOCALIZATION_CSV,
-        image_size=extraction_config["image_size"],
-        repeat_factor=extraction_config["lidc_repeat"],
-        val_fraction=extraction_config["val_fraction"],
-        seed=extraction_config["seed"],
+        image_size=config["image_size"],
+        repeat_factor=config["lidc_repeat_factor"],
+        val_fraction=config["val_fraction"],
+        seed=config["seed"],
     )
 
     # ── Nettoyage final ──────────────────────────────────────────────────
@@ -430,7 +422,7 @@ if __name__ == "__main__":
 
     print("\n" + "="*60)
     print("✓ Extraction terminée.")
-    print(f"  Cache → {extraction_config['cache_dir']}")
+    print(f"  Cache → {cache_dir}")
     print("  Lance feature_extraction.py une seule fois,")
     print("  puis train.py à chaque entraînement.")
     print("="*60)

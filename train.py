@@ -37,6 +37,7 @@ from FastV2 import (
     _resize_tensor_image
 )
 from Stratified_sampler import create_stratified_nih_loaders
+from config import config
 
 import pandas as pd
 
@@ -446,22 +447,6 @@ class AugmentedFastTrainer(FastTrainer):
 if __name__ == "__main__":
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    config = {
-        "batch_size": 8,
-        "num_workers": 2,
-        "image_size": 224,
-        "phase1_epochs": 15,
-        "phase2_epochs": 5,
-        "lr_head": 1e-3,
-        "lr_backbone": 1e-5,
-        "data_fraction": 1.0,
-        "cache_dir": "feature_cache",
-        "output_dir": "checkpoints_multitask_aug",
-        # LIDC
-        "lidc_repeat_factor": 15,      # 260 × 15 = 3900 samples
-        "lidc_loss_weight": 3.0,       # Pondération plus forte sur LIDC
-        "lidc_batch_size": 4,          # Plus petit (extraction live = plus lent)
-    }
 
     frac_tag = f"_frac{config['data_fraction']:.2f}" if config["data_fraction"] < 1.0 else ""
     cache_subdir = os.path.join(config["cache_dir"], f"features{frac_tag}")
@@ -594,64 +579,3 @@ if __name__ == "__main__":
 
     trainer.save_history()
     print("\nEntraînement Phase 1 terminé ✓")
-
-
-'''
-    # ================================================================
-    # PHASE 2 : Charger le VRAI encoder maintenant
-    # ================================================================
-
-    # Sauvegarder les poids des heads entraînées
-    head_state = {
-        k: v for k, v in model.state_dict().items()
-        if not k.startswith("encoder.")
-    }
-
-    # Reconstruire avec le vrai encoder
-    del model
-    torch.cuda.empty_cache()
-
-    encoder = RadDino()
-    model = ChestXRayMultiTask(
-        encoder=encoder, embed_dim=768, num_patches=37*37,
-        output_size=config["image_size"],
-    ).to(device)
-
-    # Restaurer les heads entraînées en Phase 1
-    model.load_state_dict(head_state, strict=False)
-
-    model.unfreeze_encoder(layers_to_unfreeze=["blocks.10", "blocks.11"])
-
-    # Dataloaders images pour Phase 2
-    train_loader, val_loader, test_loader = create_optimized_dataloaders(
-        batch_size=config["batch_size"],
-        num_workers=config["num_workers"],
-        image_size=config["image_size"],
-        data_fraction=config["data_fraction"],
-    )
-
-    optimizer_p2 = torch.optim.AdamW([
-        {'params': model.shared_cls_proj.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.shared_patch_proj.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.classification_head.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': model.localization_head.parameters(), 'lr': config["lr_head"] * 0.1},
-        {'params': [p for p in model.encoder.parameters() if p.requires_grad],
-         'lr': config["lr_backbone"]},
-    ], weight_decay=0.01)
-
-    scheduler_p2 = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer_p2, T_max=config["phase2_epochs"], eta_min=1e-7
-    )
-
-    trainer.model = model  # mettre à jour le trainer avec le vrai modèle
-    trainer.train_phase2(
-        train_loader, val_loader,
-        optimizer_p2, scheduler_p2,
-        num_epochs=config["phase2_epochs"],
-    )
-
-    # Test final
-    test_metrics = trainer._validate_e2e(test_loader)
-    print(f"\nTest Loss: {test_metrics['val_loss']:.4f}")
-   
-'''

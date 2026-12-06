@@ -30,6 +30,8 @@ import json
 import gc
 import pickle
 
+from config import config as base_config
+
 
 LIDC_DIR = "../nodulocc_dataset/lidc_png_16_bit"
 NIH_DIR  = "../nodulocc_dataset/nih_filtered_images"
@@ -1393,20 +1395,13 @@ if __name__ == "__main__":
         print(f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB\n")
 
     # ---- Configuration ----
+    # Profil rapide : ce script garde ses quatre valeurs d'origine,
+    # différentes de celles de config.py.
     config = {
-        "batch_size": 8,           # Plus gros batch (L4 a 24 GB)
-        "num_workers": 2,
-        "image_size": 224,
+        **base_config,
         "phase1_epochs": 10,         # Suffisant pour converger sur features
         "phase2_epochs": 3,          # Court fine-tuning
-        "lr_head": 1e-3,
-        "lr_backbone": 1e-5,
-        "lambda_cls": 1.0,
-        "lambda_loc": 2.0,
-        "lambda_smooth": 0.1,
-        "early_stopping": 7,
         "output_dir": "checkpoints_multitask_fast",
-        "cache_dir": "feature_cache",
         "data_fraction": 0.1,       # ← 0.5 = 33K images, 0.25 = 16K, etc.
     }
 
